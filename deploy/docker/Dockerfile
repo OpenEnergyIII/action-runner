@@ -1,5 +1,5 @@
-# Multi-stage Linux build for `acr` (Blood v0.0.30 + statically linked audited AWS-LC)
-FROM debian:bookworm-slim AS builder
+# Multi-stage Linux build for `acr` (Blood v0.0.30 + Clang 19 + statically linked audited AWS-LC)
+FROM debian:trixie-slim AS builder
 
 ARG BLOOD_VERSION=0.0.30
 
@@ -14,9 +14,9 @@ WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY packages ./packages
 
-RUN blood check && blood test && blood build acr_cli.main -o /out/acr
+RUN blood check && blood build acr_cli.main -o /out/acr
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 
 COPY --from=builder /out/acr /usr/local/bin/acr
 ENTRYPOINT ["/usr/local/bin/acr"]

@@ -146,8 +146,20 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Download native Linux binaries for OCI packaging
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-archives
+          merge-multiple: true
+
+      - name: Unpack native Linux binaries by TARGETARCH
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/amd64 dist/arm64
+          tar -xzf dist-archives/acr-${GITHUB_REF_NAME}-linux-x64.tar.gz -C dist/amd64 acr
+          tar -xzf dist-archives/acr-${GITHUB_REF_NAME}-linux-arm64.tar.gz -C dist/arm64 acr
+          chmod +x dist/amd64/acr dist/arm64/acr
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -173,10 +185,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: deploy/docker/Dockerfile
+          file: deploy/docker/Dockerfile.prebuilt
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
