@@ -1,0 +1,146 @@
+namespace acr_policy
+
+pub fn yaml_quote_safe(s: str) -> str fails { PolicyError } {
+    if has_control_or_crlf(s) {
+        fail PolicyError { message: "YAML scalar contains forbidden control or newline character" }
+    }
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenShellCompileOptions {
+    pub job_id: str,
+    pub generation: u64 = 1,
+    pub deny_rfc1918: bool = true,
+    pub deny_tailscale_cgnat: bool = true,
+    pub deny_cloud_metadata: bool = true,
+    pub cache_url: str = "",
+    pub extra_allow_endpoints: Vec<str> = [],
+}
+
+pub fn compile_openshell_policy_yaml(
+    policy: AgentPolicy,
+    opts: OpenShellCompileOptions,
+) -> str fails { PolicyError } {
+    if opts.job_id.trim().is_empty()
+        || has_control_or_crlf(opts.job_id)
+        || opts.job_id.contains("/")
+        || opts.job_id.contains("..")
+    {
+        fail PolicyError { message: "invalid job_id for OpenShell SandboxPolicy" }
+    }
+    policy.validate()?
+
+    let meta_name = yaml_quote_safe("acr-${opts.job_id}-g${opts.generation}")?
+    let policy_name = yaml_quote_safe(policy.name)?
+
+    let out = "apiVersion: openshell.io/v1alpha1\n"
+    out.push("kind: SandboxPolicy\n")
+    out.push("metadata:\n")
+    out.push("  name: $meta_name\n")
+    out.push("  labels:\n")
+    out.push("    acr.policy: $policy_name\n")
+    out.push("spec:\n")
+    out.push("  network:\n")
+    out.push("    directNic: false\n")
+    out.push("    defaultAction: deny\n")
+    out.push("    proxyOnlyEgress: ${policy.require_proxy_only_egress}\n")
+    out.push("    denyRfc1918: ${opts.deny_rfc1918}\n")
+    out.push("    denyTailscaleCgnat: ${opts.deny_tailscale_cgnat}\n")
+    out.push("    denyCloudMetadata: ${opts.deny_cloud_metadata}\n")
+    out.push("    allowEndpoints:\n")
+    if !opts.cache_url.is_empty() {
+        let q_cache = yaml_quote_safe(opts.cache_url)?
+        out.push("      - $q_cache\n")
+    }
+    for ep in opts.extra_allow_endpoints {
+        if !ep.is_empty() {
+            let q_ep = yaml_quote_safe(ep)?
+            out.push("      - $q_ep\n")
+        }
+    }
+    out.push("    l7Rules:\n")
+    for rule in policy.egress_rules {
+        let q_id = yaml_quote_safe(rule.id)?
+        let act_str = match rule.action { .Allow => "allow", .Deny => "deny" }
+        out.push("      - id: $q_id\n")
+        out.push("        action: $act_str\n")
+        out.push("        hosts:\n")
+        for h in rule.hosts {
+            let q_h = yaml_quote_safe(h)?
+            out.push("          - $q_h\n")
+        }
+        if !rule.ports.is_empty() {
+            out.push("        ports:\n")
+            for p in rule.ports {
+                out.push("          - $p\n")
+            }
+        }
+        out.push("        methods:\n")
+        for m in rule.methods {
+            let q_m = yaml_quote_safe(m)?
+            out.push("          - $q_m\n")
+        }
+        out.push("        pathPrefixes:\n")
+        for pref in rule.path_prefixes {
+            let q_pref = yaml_quote_safe(pref)?
+            out.push("          - $q_pref\n")
+        }
+    }
+
+    out.push("  credentials:\n")
+    out.push("    rawSecretsInSandbox: false\n")
+    out.push("    redactResponseSecrets: ${policy.redact_response_secrets}\n")
+    out.push("    placeholders:\n")
+    for sb in policy.secret_bindings {
+        let q_var = yaml_quote_safe(sb.env_var)?
+        let q_ph = yaml_quote_safe(mint_placeholder(opts.job_id, opts.generation, sb.env_var))?
+        let q_hdr = yaml_quote_safe(sb.inject_header)?
+        let q_sch = yaml_quote_safe(sb.inject_scheme)?
+        out.push("      - envVar: $q_var\n")
+        out.push("        placeholder: $q_ph\n")
+        out.push("        injectHeader: $q_hdr\n")
+        out.push("        injectScheme: $q_sch\n")
+        out.push("        allowedHosts:\n")
+        for h in sb.allowed_hosts {
+            let q_h = yaml_quote_safe(h)?
+            out.push("          - $q_h\n")
+        }
+        out.push("        allowedPathPrefixes:\n")
+        for pref in sb.allowed_path_prefixes {
+            let q_pref = yaml_quote_safe(pref)?
+            out.push("          - $q_pref\n")
+        }
+    }
+
+    out.push("  filesystem:\n")
+    out.push("    readOnlyRootfs: ${policy.filesystem.read_only_rootfs}\n")
+    if !policy.filesystem.allow_read.is_empty() {
+        out.push("    allowRead:\n")
+        for rp in policy.filesystem.allow_read {
+            let q_rp = yaml_quote_safe(rp)?
+            out.push("      - $q_rp\n")
+        }
+    }
+    if !policy.filesystem.allow_write.is_empty() {
+        out.push("    allowWrite:\n")
+        for wp in policy.filesystem.allow_write {
+            let q_wp = yaml_quote_safe(wp)?
+            out.push("      - $q_wp\n")
+        }
+    }
+    if !policy.filesystem.deny_paths.is_empty() {
+        out.push("    denyPaths:\n")
+        for dp in policy.filesystem.deny_paths {
+            let q_dp = yaml_quote_safe(dp)?
+            out.push("      - $q_dp\n")
+        }
+    }
+    out.push("    secretMounts:\n")
+    out.push("      - path: \"/run/secrets/acr_jit\"\n")
+    out.push("        mode: \"0400\"\n")
+    out.push("  audit:\n")
+    out.push("    enabled: true\n")
+    out
+}

@@ -1,0 +1,60 @@
+# Example fail-closed AI-agent L7 egress & secret-mediation policy for action-runner (acr v0.2+)
+[policy]
+name = "ai-coding-agent"
+default_action = "deny"
+require_proxy_only_egress = true
+redact_response_secrets = true
+
+[[policy.egress]]
+id = "anthropic-messages"
+action = "allow"
+hosts = ["api.anthropic.com"]
+ports = [443]
+methods = ["POST"]
+path_prefixes = ["/v1/messages"]
+allow_private_destinations = false
+
+[[policy.egress]]
+id = "openai-responses"
+action = "allow"
+hosts = ["api.openai.com"]
+ports = [443]
+methods = ["POST"]
+path_prefixes = ["/v1/responses", "/v1/chat/completions"]
+allow_private_destinations = false
+
+[[policy.egress]]
+id = "github-repo-api"
+action = "allow"
+hosts = ["api.github.com"]
+ports = [443]
+methods = ["GET", "POST"]
+path_prefixes = ["/repos/example-org/example-repo/"]
+allow_private_destinations = false
+
+[[policy.secrets]]
+env_var = "ANTHROPIC_API_KEY"
+inject_header = "x-api-key"
+inject_scheme = ""
+allowed_hosts = ["api.anthropic.com"]
+allowed_path_prefixes = ["/v1/messages"]
+
+[[policy.secrets]]
+env_var = "OPENAI_API_KEY"
+inject_header = "Authorization"
+inject_scheme = "Bearer "
+allowed_hosts = ["api.openai.com"]
+allowed_path_prefixes = ["/v1/responses", "/v1/chat/completions"]
+
+[[policy.secrets]]
+env_var = "GITHUB_TOKEN"
+inject_header = "Authorization"
+inject_scheme = "Bearer "
+allowed_hosts = ["api.github.com"]
+allowed_path_prefixes = ["/repos/example-org/example-repo/"]
+
+[policy.filesystem]
+read_only_rootfs = true
+allow_read = ["/workspace", "/usr", "/lib", "/bin"]
+allow_write = ["/workspace", "/tmp"]
+deny_paths = ["/etc/shadow", "/root/.ssh", "/proc/kcore"]

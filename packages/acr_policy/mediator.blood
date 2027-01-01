@@ -1,0 +1,591 @@
+namespace acr_policy
+
+pub const PLACEHOLDER_PREFIX: str = "acr_ph_"
+pub const REDACTED_MARKER: str = "[REDACTED:ACR_SECRET]"
+
+@derive(Eq, Show, std.Json)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediationRequest {
+    pub job_id: str,
+    pub generation: u64,
+    pub method: str,
+    pub target_url: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: str,
+}
+
+@derive(Eq, Hash, Copy, Show, std.Json)
+pub enum MediationOutcomeKind {
+    Allowed,
+    AllowedWithSecret,
+    DeniedPolicy,
+    DeniedExfiltration,
+    DeniedRevokedLease,
+    DeniedCrossLease,
+    DeniedMalformed,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuditEvent {
+    pub seq: u64,
+    pub job_id: str,
+    pub generation: u64,
+    pub method: str,
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+    pub outcome: MediationOutcomeKind,
+    pub matched_rule_id: str,
+    pub injected_secret_vars: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediationResult {
+    pub allowed: bool,
+    pub http_status: u16,
+    pub outcome: MediationOutcomeKind,
+    pub matched_rule_id: str,
+    pub target_url: str,
+    pub outbound_headers: Vec<HttpHeader>,
+    pub injected_secret_vars: Vec<str>,
+    pub reason: str,
+    pub audit: AuditEvent,
+}
+
+@derive(Show)
+pub struct HostSecretEntry {
+    pub env_var: str,
+    pub placeholder: str,
+    pub real_value: std.Redacted<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaceholderEnvVar {
+    pub env_var: str,
+    pub placeholder: str,
+}
+
+pub struct LeasePolicySession {
+    pub job_id: str,
+    pub generation: u64,
+    pub spoke_id: str,
+    pub policy: AgentPolicy,
+    pub active: bool,
+    pub secrets: Vec<HostSecretEntry>,
+    pub audit_seq: u64,
+    pub audit_log: Vec<AuditEvent>,
+}
+
+pub fn mint_placeholder(job_id: str, generation: u64, env_var: str) -> str {
+    "${PLACEHOLDER_PREFIX}${job_id}_g${generation}_${env_var}"
+}
+
+pub fn LeasePolicySession.mint(
+    job_id: str,
+    generation: u64,
+    spoke_id: str,
+    move policy: AgentPolicy,
+    host_secrets: [(str, str)],
+) -> LeasePolicySession fails { PolicyError } {
+    if job_id.trim().is_empty() || has_control_or_crlf(job_id) || job_id.contains(" ") {
+        fail PolicyError { message: "invalid job_id for policy session" }
+    }
+    if generation == 0 {
+        fail PolicyError { message: "policy session generation must be >= 1" }
+    }
+    policy.validate()?
+
+    let entries: Vec<HostSecretEntry> = []
+    for pair in host_secrets {
+        let env_name = pair.0
+        let raw_val = pair.1
+        if raw_val.is_empty() {
+            fail PolicyError { message: "secret value for '$env_name' must be non-empty" }
+        }
+        let declared = for sb in policy.secret_bindings {
+            if sb.env_var == env_name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !declared {
+            fail PolicyError { message: "secret '$env_name' is not declared in policy.secrets" }
+        }
+        let ph = mint_placeholder(job_id, generation, env_name)
+        entries.push(HostSecretEntry {
+            env_var: env_name.clone(),
+            placeholder: ph,
+            real_value: std.Redacted.new(raw_val.clone()),
+        })
+    }
+
+    LeasePolicySession {
+        job_id: job_id.clone(),
+        generation: generation,
+        spoke_id: spoke_id.clone(),
+        policy: move policy,
+        active: true,
+        secrets: move entries,
+        audit_seq: 0,
+        audit_log: [],
+    }
+}
+
+pub fn LeasePolicySession.sandbox_env_placeholders(s: LeasePolicySession) -> Vec<PlaceholderEnvVar> {
+    let out: Vec<PlaceholderEnvVar> = []
+    if !s.active {
+        return out
+    }
+    for entry in s.secrets {
+        out.push(PlaceholderEnvVar {
+            env_var: entry.env_var.clone(),
+            placeholder: entry.placeholder.clone(),
+        })
+    }
+    out
+}
+
+pub fn LeasePolicySession.revoke(mut s: LeasePolicySession) {
+    s.active = false
+    s.secrets.clear()
+}
+
+priv fn find_binding(bindings: [SecretBinding], env_var: str) -> Option<SecretBinding> {
+    for sb in bindings {
+        if sb.env_var == env_var {
+            return .Some(sb.clone())
+        }
+    }
+    .None
+}
+
+pub fn binding_allows_target(sb: SecretBinding, host: str, normalized_path: str) -> bool {
+    let host_ok = for h in sb.allowed_hosts {
+        if std.text.ascii_lower_str(h.trim()) == std.text.ascii_lower_str(host.trim()) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !host_ok {
+        return false
+    }
+    for pref in sb.allowed_path_prefixes {
+        if path_matches_prefix(pref, normalized_path) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AgentPolicy.is_secret_authorized_for(
+    p: AgentPolicy,
+    env_var: str,
+    method: str,
+    raw_url: str,
+) -> bool {
+    let dec = p.evaluate_egress(method, raw_url)
+    if !dec.allowed {
+        return false
+    }
+    let .Some(sb) = find_binding(p.secret_bindings.view_of(), env_var) else {
+        return false
+    }
+    binding_allows_target(sb, dec.host, dec.normalized_path)
+}
+
+priv fn text_contains_foreign_placeholder(text: str, own_prefix: str) -> bool {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let found = text.find_from(PLACEHOLDER_PREFIX, pos) catch { NotFound {} => return false }
+        let tail = text[found..text.len()]
+        if !tail.starts_with(own_prefix) {
+            return true
+        }
+        pos = found + PLACEHOLDER_PREFIX.len()
+    }
+    false
+}
+
+priv fn is_hop_or_internal_header(lower_name: str) -> bool {
+    lower_name == "proxy-connection"
+        || lower_name == "proxy-authorization"
+        || lower_name == "connection"
+        || lower_name == "keep-alive"
+        || lower_name == "transfer-encoding"
+        || lower_name == "host"
+        || lower_name == "content-length"
+        || lower_name == "x-acr-target-url"
+        || lower_name == "x-acr-lease-job"
+        || lower_name == "x-acr-lease-gen"
+}
+
+priv fn record_result(
+    mut s: LeasePolicySession,
+    method: str,
+    host: str,
+    port: u16,
+    path: str,
+    allowed: bool,
+    http_status: u16,
+    outcome: MediationOutcomeKind,
+    matched_rule_id: str,
+    target_url: str,
+    move outbound_headers: Vec<HttpHeader>,
+    move injected_secret_vars: Vec<str>,
+    reason: str,
+) -> MediationResult {
+    s.audit_seq += 1
+    let audit = AuditEvent {
+        seq: s.audit_seq,
+        job_id: s.job_id.clone(),
+        generation: s.generation,
+        method: method.clone(),
+        host: host.clone(),
+        port: port,
+        path: path.clone(),
+        outcome: outcome,
+        matched_rule_id: matched_rule_id.clone(),
+        injected_secret_vars: injected_secret_vars.clone(),
+        reason: reason.clone(),
+    }
+    s.audit_log.push(audit.clone())
+    MediationResult {
+        allowed: allowed,
+        http_status: http_status,
+        outcome: outcome,
+        matched_rule_id: matched_rule_id.clone(),
+        target_url: target_url.clone(),
+        outbound_headers: move outbound_headers,
+        injected_secret_vars: move injected_secret_vars,
+        reason: reason.clone(),
+        audit: move audit,
+    }
+}
+
+priv fn contains_any_active_placeholder(secrets: [HostSecretEntry], req: MediationRequest) -> bool {
+    for entry in secrets {
+        if req.target_url.contains(entry.placeholder) || req.body.contains(entry.placeholder) {
+            return true
+        }
+        for h in req.headers {
+            if h.value.contains(entry.placeholder) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn LeasePolicySession.mediate_request(
+    mut s: LeasePolicySession,
+    req: MediationRequest,
+) -> MediationResult {
+    if !s.active {
+        return record_result(
+            mut s,
+            req.method,
+            "",
+            0,
+            "",
+            false,
+            403,
+            .DeniedRevokedLease,
+            "",
+            "",
+            [],
+            [],
+            "lease policy session has been revoked",
+        )
+    }
+
+    if req.job_id != s.job_id || req.generation != s.generation {
+        return record_result(
+            mut s,
+            req.method,
+            "",
+            0,
+            "",
+            false,
+            403,
+            .DeniedCrossLease,
+            "",
+            "",
+            [],
+            [],
+            "request lease (${req.job_id}:g${req.generation}) does not match active session (${s.job_id}:g${s.generation})",
+        )
+    }
+
+    let own_prefix = "${PLACEHOLDER_PREFIX}${s.job_id}_g${s.generation}_"
+    let foreign = text_contains_foreign_placeholder(req.target_url, own_prefix)
+        || text_contains_foreign_placeholder(req.body, own_prefix)
+    if !foreign {
+        for h in req.headers {
+            if text_contains_foreign_placeholder(h.value, own_prefix) {
+                foreign = true
+                break
+            }
+        }
+    }
+    if foreign {
+        return record_result(
+            mut s,
+            req.method,
+            "",
+            0,
+            "",
+            false,
+            403,
+            .DeniedCrossLease,
+            "",
+            "",
+            [],
+            [],
+            "request carries foreign-lease secret placeholder token",
+        )
+    }
+
+    let dec = s.policy.evaluate_egress(req.method, req.target_url)
+    if !dec.allowed {
+        let has_ph = contains_any_active_placeholder(s.secrets.view_of(), req)
+        let outcome: MediationOutcomeKind = if has_ph {
+            .DeniedExfiltration
+        } else if dec.kind == .DenyMalformedUrl || dec.kind == .DenyPathTraversal {
+            .DeniedMalformed
+        } else {
+            .DeniedPolicy
+        }
+        let reason = if has_ph {
+            "blocked secret exfiltration attempt to denied endpoint (${dec.reason})"
+        } else {
+            dec.reason.clone()
+        }
+        return record_result(
+            mut s,
+            req.method,
+            dec.host,
+            dec.port,
+            dec.normalized_path,
+            false,
+            403,
+            outcome,
+            dec.matched_rule_id,
+            "",
+            [],
+            [],
+            reason,
+        )
+    }
+
+    // Never allow any secret placeholder in the URL (path/query) or request body, even to an allowlisted host.
+    for entry in s.secrets {
+        if req.target_url.contains(entry.placeholder) {
+            return record_result(
+                mut s,
+                req.method,
+                dec.host,
+                dec.port,
+                dec.normalized_path,
+                false,
+                403,
+                .DeniedExfiltration,
+                dec.matched_rule_id,
+                "",
+                [],
+                [],
+                "blocked placeholder for '${entry.env_var}' in request URL/query",
+            )
+        }
+        if req.body.contains(entry.placeholder) {
+            return record_result(
+                mut s,
+                req.method,
+                dec.host,
+                dec.port,
+                dec.normalized_path,
+                false,
+                403,
+                .DeniedExfiltration,
+                dec.matched_rule_id,
+                "",
+                [],
+                [],
+                "blocked placeholder for '${entry.env_var}' in request body",
+            )
+        }
+    }
+
+    let outbound_headers: Vec<HttpHeader> = []
+    let injected_vars: Vec<str> = []
+
+    for h in req.headers {
+        if has_control_or_crlf(h.name) || has_control_or_crlf(h.value) {
+            return record_result(
+                mut s,
+                req.method,
+                dec.host,
+                dec.port,
+                dec.normalized_path,
+                false,
+                400,
+                .DeniedMalformed,
+                dec.matched_rule_id,
+                "",
+                [],
+                [],
+                "header contains forbidden control characters",
+            )
+        }
+        let lower_name = std.text.ascii_lower_str(h.name.trim())
+        let matched_secret: Option<u64> = .None
+        for idx in 0u64..s.secrets.len() {
+            if h.value.contains(s.secrets[idx].placeholder) {
+                if matched_secret.is_some() {
+                    return record_result(
+                        mut s,
+                        req.method,
+                        dec.host,
+                        dec.port,
+                        dec.normalized_path,
+                        false,
+                        403,
+                        .DeniedExfiltration,
+                        dec.matched_rule_id,
+                        "",
+                        [],
+                        [],
+                        "multiple secret placeholders smuggled in single header '${h.name}'",
+                    )
+                }
+                matched_secret = .Some(idx)
+            }
+        }
+
+        if matched_secret is .Some(sidx) {
+            let entry = s.secrets[sidx]
+            let .Some(sb) = find_binding(s.policy.secret_bindings.view_of(), entry.env_var) else {
+                return record_result(
+                    mut s,
+                    req.method,
+                    dec.host,
+                    dec.port,
+                    dec.normalized_path,
+                    false,
+                    403,
+                    .DeniedExfiltration,
+                    dec.matched_rule_id,
+                    "",
+                    [],
+                    [],
+                    "secret '${entry.env_var}' has no binding in policy",
+                )
+            }
+            if !binding_allows_target(sb, dec.host, dec.normalized_path) {
+                return record_result(
+                    mut s,
+                    req.method,
+                    dec.host,
+                    dec.port,
+                    dec.normalized_path,
+                    false,
+                    403,
+                    .DeniedExfiltration,
+                    dec.matched_rule_id,
+                    "",
+                    [],
+                    [],
+                    "secret '${entry.env_var}' is not authorized for ${dec.host}${dec.normalized_path}",
+                )
+            }
+            if lower_name != std.text.ascii_lower_str(sb.inject_header.trim()) {
+                return record_result(
+                    mut s,
+                    req.method,
+                    dec.host,
+                    dec.port,
+                    dec.normalized_path,
+                    false,
+                    403,
+                    .DeniedExfiltration,
+                    dec.matched_rule_id,
+                    "",
+                    [],
+                    [],
+                    "secret '${entry.env_var}' placeholder placed in unauthorized header '${h.name}'",
+                )
+            }
+            let expected_val = "${sb.inject_scheme}${entry.placeholder}"
+            if h.value.trim() != expected_val {
+                return record_result(
+                    mut s,
+                    req.method,
+                    dec.host,
+                    dec.port,
+                    dec.normalized_path,
+                    false,
+                    403,
+                    .DeniedExfiltration,
+                    dec.matched_rule_id,
+                    "",
+                    [],
+                    [],
+                    "secret '${entry.env_var}' header value did not match expected scheme/placeholder",
+                )
+            }
+            let real_header_val = "${sb.inject_scheme}${entry.real_value.expose().to_owned()}"
+            outbound_headers.push(HttpHeader {
+                name: sb.inject_header.clone(),
+                value: real_header_val,
+            })
+            injected_vars.push(entry.env_var.clone())
+        } else if !is_hop_or_internal_header(lower_name) {
+            outbound_headers.push(HttpHeader {
+                name: h.name.clone(),
+                value: h.value.clone(),
+            })
+        }
+    }
+
+    let outcome: MediationOutcomeKind = if injected_vars.is_empty() {
+        .Allowed
+    } else {
+        .AllowedWithSecret
+    }
+    record_result(
+        mut s,
+        req.method,
+        dec.host,
+        dec.port,
+        dec.normalized_path,
+        true,
+        200,
+        outcome,
+        dec.matched_rule_id,
+        req.target_url,
+        move outbound_headers,
+        move injected_vars,
+        dec.reason,
+    )
+}
+
+pub fn LeasePolicySession.redact_response(s: LeasePolicySession, text: str) -> str {
+    if !s.policy.redact_response_secrets || text.is_empty() {
+        return text.clone()
+    }
+    let cur = text.clone()
+    for entry in s.secrets {
+        let raw = entry.real_value.expose().to_owned()
+        if !raw.is_empty() && cur.contains(raw) {
+            cur = cur.replace(raw, REDACTED_MARKER)
+        }
+    }
+    cur
+}

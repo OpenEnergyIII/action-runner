@@ -5,6 +5,8 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_deps: [
         Dep { name: "acr_core" }
+        Dep { name: "acr_policy" }
+        Dep { name: "acr_sandbox", caps: [.Fs, .Net, .Process] }
         Dep { name: "acr_crypto", caps: [.Random] }
         Dep { name: "acr_store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "acr_config", caps: [.Env, .Fs] }

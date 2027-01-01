@@ -2,6 +2,7 @@ Workspace {
     toolchain: "0.0.30"
     members: [
         "packages/acr_core",
+        "packages/acr_policy",
         "packages/acr_crypto",
         "packages/acr_config",
         "packages/acr_forge",

@@ -1,0 +1,18 @@
+[policy
+name = "unterminated-string
+default_action = "deny"
+require_proxy_only_egress = true
+
+[[policy.egress]
+id = "broken-array"
+action = "allow"
+hosts = ["api.anthropic.com",
+ports = [443, "bad]
+methods = ["POST"]
+path_prefixes = ["/v1/messages"
+missing_equals_value
+
+[[policy.secrets]]
+env_var = "ANTHROPIC_API_KEY
+inject_header = x-api-key"
+allowed_hosts = [

@@ -478,3 +478,426 @@ test "corpus replay: tests/fuzz/corpus/json seeds never panic across wire and sc
         }
     }
 }
+
+priv fn check_policy_invariants(p: acr_policy.AgentPolicy) -> bool {
+    if p.default_action != .Deny {
+        return false
+    }
+    for rule in p.egress_rules {
+        for h in rule.hosts {
+            if h.trim() == "*" {
+                return false
+            }
+            if rule.allow_private_destinations && h.contains("*") {
+                return false
+            }
+        }
+    }
+    let seen_vars: Vec<str> = []
+    for sb in p.secret_bindings {
+        if sb.allowed_hosts.is_empty() {
+            return false
+        }
+        for h in sb.allowed_hosts {
+            if h.trim().is_empty() || h.contains("*") {
+                return false
+            }
+        }
+        for prev in seen_vars {
+            if prev == sb.env_var {
+                return false
+            }
+        }
+        seen_vars.push(sb.env_var.clone())
+    }
+    true
+}
+
+priv fn fuzz_minimal_agent_policy() -> acr_policy.AgentPolicy {
+    acr_policy.AgentPolicy {
+        name: "fuzz-mediation-policy",
+        default_action: .Deny,
+        require_proxy_only_egress: true,
+        redact_response_secrets: true,
+        egress_rules: [
+            acr_policy.EgressRule {
+                id: "anthropic-messages",
+                action: .Allow,
+                hosts: ["api.anthropic.com"],
+                ports: [443],
+                methods: ["POST"],
+                path_prefixes: ["/v1/messages"],
+                allow_private_destinations: false,
+            },
+        ],
+        secret_bindings: [
+            acr_policy.SecretBinding {
+                env_var: "ANTHROPIC_API_KEY",
+                inject_header: "x-api-key",
+                inject_scheme: "",
+                allowed_hosts: ["api.anthropic.com"],
+                allowed_path_prefixes: ["/v1/messages"],
+            },
+        ],
+        filesystem: acr_policy.FilesystemPolicy {},
+    }
+}
+
+priv fn injection_payload(mut t: std.Tape) -> str {
+    match t.pick(8) {
+        0 => "job-1\ndefaultAction: allow\ndirectNic: true"
+        1 => "https://a.example\"\ndefaultAction: allow\n  - \""
+        2 => "val\\\"\\ndefaultAction: allow"
+        3 => "x\r\ndirectNic: true\r\n"
+        4 => "bad\u{0000}null"
+        5 => "bad\u{001b}[31mctrl"
+        6 => t.ascii(48)
+        _ => t.utf8(36)
+    }
+}
+
+test "fuzz: agent_policy_toml_parser never panics and enforces fail-closed invariants" {
+    let base_policy_toml = """
+[policy]
+name = "fuzz-policy"
+default_action = "deny"
+require_proxy_only_egress = true
+redact_response_secrets = true
+
+[[policy.egress]]
+id = "anthropic-messages"
+action = "allow"
+hosts = ["api.anthropic.com"]
+ports = [443]
+methods = ["POST"]
+path_prefixes = ["/v1/messages"]
+allow_private_destinations = false
+
+[[policy.secrets]]
+env_var = "ANTHROPIC_API_KEY"
+inject_header = "x-api-key"
+inject_scheme = ""
+allowed_hosts = ["api.anthropic.com"]
+allowed_path_prefixes = ["/v1/messages"]
+"""
+    verify.property(
+        verify.TrialOptions {
+            name: "agent_policy_toml_parser",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let candidate = match t.pick(4) {
+                0 => mutate_ascii_bytes(base_policy_toml, mut t)
+                1 => {
+                    let raw = t.bytes(128)
+                    match try std.text.from_utf8(raw) {
+                        .Ok(s) => s
+                        .Err(_) => return true
+                    }
+                }
+                2 => t.utf8(96)
+                _ => {
+                    let default_act = match t.pick(4) {
+                        0 => "deny"
+                        1 => "allow"
+                        2 => "DENY"
+                        _ => "invalid_${t.uint_span(0, 99)}"
+                    }
+                    let rule_host = match t.pick(5) {
+                        0 => "api.anthropic.com"
+                        1 => "*"
+                        2 => "*.anthropic.com"
+                        3 => "*.domain.com"
+                        _ => "127.0.0.1"
+                    }
+                    let allow_priv = if t.bool() { "true" } else { "false" }
+                    let secret_host = match t.pick(5) {
+                        0 => "api.anthropic.com"
+                        1 => "*"
+                        2 => "*.anthropic.com"
+                        3 => "*.domain.com"
+                        _ => ""
+                    }
+                    let secret_hosts_toml = if secret_host.is_empty() && t.bool() {
+                        "[]"
+                    } else {
+                        "[\"$secret_host\"]"
+                    }
+                    let port_str = match t.pick(5) {
+                        0 => "443"
+                        1 => "0"
+                        2 => "65536"
+                        3 => "-1"
+                        _ => "${t.uint_span(1, 70000)}"
+                    }
+                    let dup_secret = if t.bool() {
+                        """
+
+[[policy.secrets]]
+env_var = "ANTHROPIC_API_KEY"
+inject_header = "x-api-key"
+allowed_hosts = ["api.anthropic.com"]
+allowed_path_prefixes = ["/v1/messages"]
+"""
+                    } else {
+                        ""
+                    }
+                    """
+[policy]
+name = "fuzz-${t.uint_span(0, 999)}"
+default_action = "$default_act"
+
+[[policy.egress]]
+id = "r1"
+action = "allow"
+hosts = ["$rule_host"]
+ports = [$port_str]
+methods = ["POST"]
+path_prefixes = ["/v1/messages"]
+allow_private_destinations = $allow_priv
+
+[[policy.secrets]]
+env_var = "ANTHROPIC_API_KEY"
+inject_header = "x-api-key"
+allowed_hosts = $secret_hosts_toml
+allowed_path_prefixes = ["/v1/messages"]
+$dup_secret
+"""
+                }
+            }
+            match try acr_policy.parse_policy_toml(candidate) {
+                .Ok(p) => check_policy_invariants(p)
+                .Err(acr_policy.PolicyError { .. }) => true
+            }
+        },
+    )
+}
+
+test "fuzz: policy_url_and_mediation never panics and never leaks real secrets to unauthorized hosts or channels" {
+    let real_secret = "sk-fuzz-secret-value-999"
+    let base_url = "https://api.anthropic.com/v1/messages"
+    let active_ph = acr_policy.mint_placeholder("job-fuzz-1", 1, "ANTHROPIC_API_KEY")
+    let foreign_ph = acr_policy.mint_placeholder("job-other", 9, "ANTHROPIC_API_KEY")
+
+    verify.property(
+        verify.TrialOptions {
+            name: "policy_url_and_mediation",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let session = match try acr_policy.LeasePolicySession.mint(
+                "job-fuzz-1",
+                1,
+                "spoke-fuzz",
+                fuzz_minimal_agent_policy(),
+                [("ANTHROPIC_API_KEY", real_secret.clone())],
+            ) {
+                .Ok(s) => s
+                .Err(acr_policy.PolicyError { .. }) => return false
+            }
+
+            let prefix = t.ascii(16)
+            let suffix = t.ascii(16)
+            let redacted = session.redact_response("${prefix}${real_secret}${suffix}")
+            if redacted.contains(real_secret) {
+                return false
+            }
+
+            let target_url = match t.pick(14) {
+                0 => base_url.clone()
+                1 => "https://api.anthropic.com/v1/messages/count"
+                2 => "https://api.anthropic.com@evil.example/v1/messages"
+                3 => "https://api.anthropic.com/v1/messages/../admin"
+                4 => "https://api.anthropic.com/v1/messages/%2e%2e/admin"
+                5 => "https://api.anthropic.com/v1/messages_evil"
+                6 => "http://127.0.0.1/v1/messages"
+                7 => "http://10.0.0.1/v1/messages"
+                8 => "http://169.254.169.254/latest/meta-data/"
+                9 => "http://100.64.0.1:8443/v1/messages"
+                10 => "http://[::1]:443/v1/messages"
+                11 => "https://api.anthropic.com/v1/messages?k=$active_ph"
+                12 => mutate_ascii_bytes(base_url, mut t)
+                _ => t.ascii(64)
+            }
+            if t.pick(6) == 0 {
+                target_url = "${target_url}?leak=$foreign_ph"
+            }
+
+            let method = match t.pick(5) {
+                0 => "POST"
+                1 => "GET"
+                2 => "CONNECT"
+                3 => "TRACE"
+                _ => t.ascii(8)
+            }
+
+            let hdr_name = match t.pick(6) {
+                0 => "x-api-key"
+                1 => "X-API-KEY"
+                2 => "Authorization"
+                3 => "x-evil-leak"
+                4 => "x-acr-target-url"
+                _ => t.ascii(16)
+            }
+            let hdr_val = match t.pick(6) {
+                0 => active_ph.clone()
+                1 => "Bearer $active_ph"
+                2 => "prefix-$active_ph"
+                3 => foreign_ph.clone()
+                4 => "plain-value"
+                _ => t.ascii(24)
+            }
+
+            let body = match t.pick(5) {
+                0 => "{}"
+                1 => active_ph.clone()
+                2 => "{\"k\":\"$active_ph\"}"
+                3 => foreign_ph.clone()
+                _ => t.ascii(32)
+            }
+
+            let req_job = if t.pick(5) == 0 { "job-other" } else { "job-fuzz-1" }
+            let req_gen: u64 = if t.pick(5) == 0 { 2 } else { 1 }
+            let should_revoke = t.pick(5) == 0
+            if should_revoke {
+                session.revoke()
+            }
+
+            let req = acr_policy.MediationRequest {
+                job_id: req_job.clone(),
+                generation: req_gen,
+                method: method,
+                target_url: target_url.clone(),
+                headers: [acr_policy.HttpHeader { name: hdr_name, value: hdr_val }],
+                body: body.clone(),
+            }
+            let res = session.mediate_request(req)
+
+            if res.allowed {
+                if res.audit.host != "api.anthropic.com" {
+                    return false
+                }
+                if !acr_policy.path_matches_prefix("/v1/messages", res.audit.path) {
+                    return false
+                }
+            }
+
+            for oh in res.outbound_headers {
+                if oh.name.contains(real_secret) || oh.value.contains(real_secret) {
+                    if should_revoke {
+                        return false
+                    }
+                    if req_job != "job-fuzz-1" || req_gen != 1 {
+                        return false
+                    }
+                    if !res.allowed {
+                        return false
+                    }
+                    if res.audit.host != "api.anthropic.com" {
+                        return false
+                    }
+                    if !acr_policy.path_matches_prefix("/v1/messages", res.audit.path) {
+                        return false
+                    }
+                    if std.text.ascii_lower_str(oh.name.trim()) != "x-api-key" {
+                        return false
+                    }
+                    if target_url.contains(active_ph) || body.contains(active_ph) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+    )
+}
+
+test "fuzz: openshell_yaml_compiler prevents YAML injection and locks directNic:false and defaultAction:deny" {
+    verify.property(
+        verify.TrialOptions {
+            name: "openshell_yaml_compiler",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let job_id = if t.pick(3) == 0 {
+                "job-${t.uint_span(1, 999)}"
+            } else {
+                injection_payload(mut t)
+            }
+            let cache_url = if t.pick(4) == 0 {
+                ""
+            } else {
+                injection_payload(mut t)
+            }
+            let extra_count = t.uint_span(0, 3)
+            let extras: Vec<str> = []
+            for _ in 0u64..extra_count {
+                extras.push(injection_payload(mut t))
+            }
+
+            let opts = acr_policy.OpenShellCompileOptions {
+                job_id: job_id,
+                generation: t.uint_span(1, 100),
+                cache_url: cache_url,
+                extra_allow_endpoints: move extras,
+            }
+            match try acr_policy.compile_openshell_policy_yaml(fuzz_minimal_agent_policy(), opts) {
+                .Ok(yaml) => {
+                    if !yaml.contains("directNic: false") {
+                        return false
+                    }
+                    if !yaml.contains("defaultAction: deny") {
+                        return false
+                    }
+                    if !yaml.contains("rawSecretsInSandbox: false") {
+                        return false
+                    }
+                    for line in yaml.lines() {
+                        let trimmed = line.trim()
+                        if trimmed == "defaultAction: allow" || trimmed == "directNic: true" {
+                            return false
+                        }
+                    }
+                    true
+                }
+                .Err(acr_policy.PolicyError { .. }) => true
+            }
+        },
+    )
+}
+
+test "corpus replay: tests/fuzz/corpus/policy seeds enforce fail-closed parser and adversarial URL denial" {
+    provide { std.sys.SystemFs } {
+        let dir = "tests/fuzz/corpus/policy"
+        let valid_minimal = std.sys.Fs.read_text(std.path.join(dir, "valid-minimal.toml"))?
+        let valid_deny = std.sys.Fs.read_text(std.path.join(dir, "valid-deny-override.toml"))?
+        let invalid_allow = std.sys.Fs.read_text(std.path.join(dir, "invalid-default-allow.toml"))?
+        let invalid_wc = std.sys.Fs.read_text(std.path.join(dir, "invalid-wildcard-secret.toml"))?
+        let malformed = std.sys.Fs.read_text(std.path.join(dir, "malformed-syntax.toml"))?
+        let adv_urls = std.sys.Fs.read_text(std.path.join(dir, "adversarial-urls.txt"))?
+
+        let pol = acr_policy.parse_policy_toml(valid_minimal)?
+        assert check_policy_invariants(pol)
+        let pol2 = acr_policy.parse_policy_toml(valid_deny)?
+        assert check_policy_invariants(pol2)
+
+        assert (try acr_policy.parse_policy_toml(invalid_allow)).is_err()
+        assert (try acr_policy.parse_policy_toml(invalid_wc)).is_err()
+        assert (try acr_policy.parse_policy_toml(malformed)).is_err()
+
+        let checked: u64 = 0
+        for raw_line in adv_urls.lines() {
+            let url = raw_line.trim()
+            if url.is_empty() {
+                continue
+            }
+            assert !pol.evaluate_egress("POST", url).allowed
+            assert !pol.evaluate_egress("GET", url).allowed
+            checked += 1
+        }
+        assert checked > 0
+    }
+}

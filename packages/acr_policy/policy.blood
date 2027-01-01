@@ -1,0 +1,893 @@
+namespace acr_policy
+
+@derive(Eq, Hash, Copy, Show, std.Json)
+pub enum PolicyAction {
+    Allow,
+    Deny,
+}
+
+@derive(Eq, Show)
+pub struct PolicyError {
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EgressRule {
+    pub id: str,
+    pub action: PolicyAction,
+    pub hosts: Vec<str>,
+    pub ports: Vec<u16>,
+    pub methods: Vec<str>,
+    pub path_prefixes: Vec<str>,
+    pub allow_private_destinations: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SecretBinding {
+    pub env_var: str,
+    pub inject_header: str,
+    pub inject_scheme: str = "",
+    pub allowed_hosts: Vec<str>,
+    pub allowed_path_prefixes: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FilesystemPolicy {
+    pub read_only_rootfs: bool = true,
+    pub allow_read: Vec<str> = [],
+    pub allow_write: Vec<str> = [],
+    pub deny_paths: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentPolicy {
+    pub name: str,
+    pub default_action: PolicyAction = .Deny,
+    pub require_proxy_only_egress: bool = true,
+    pub redact_response_secrets: bool = true,
+    pub egress_rules: Vec<EgressRule> = [],
+    pub secret_bindings: Vec<SecretBinding> = [],
+    pub filesystem: FilesystemPolicy = FilesystemPolicy {},
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedTargetUrl {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub raw_path: str,
+    pub normalized_path: str,
+    pub query: str,
+}
+
+@derive(Eq, Hash, Copy, Show, std.Json)
+pub enum EgressDecisionKind {
+    Allow,
+    DenyDefault,
+    DenyRule,
+    DenyMalformedUrl,
+    DenyPrivateDestination,
+    DenyPathTraversal,
+    DenyUnsafeMethod,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EgressDecision {
+    pub allowed: bool,
+    pub kind: EgressDecisionKind,
+    pub matched_rule_id: str,
+    pub host: str,
+    pub port: u16,
+    pub normalized_path: str,
+    pub reason: str,
+}
+
+pub fn has_control_or_crlf(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            buf.push_byte(b - 32)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_valid_method_token(m: str) -> bool {
+    if m.is_empty() || m.len() > 16 {
+        return false
+    }
+    let i: u64 = 0
+    while i < m.len() {
+        let b = m.byte(i)
+        if !(b >= 65 && b <= 90) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 45
+            || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_env_var(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_ipv4_octets(host: str) -> Option<[u8; 4]> {
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: [u8; 4] = [0u8; 4]
+    for idx in 0u64..4 {
+        let seg = parts[idx]
+        if seg.is_empty() || seg.len() > 3 {
+            return .None
+        }
+        let j: u64 = 0
+        while j < seg.len() {
+            if !is_ascii_digit(seg.byte(j)) {
+                return .None
+            }
+            j += 1
+        }
+        let val = std.num.parse_u64(seg) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow {} => return .None
+        }
+        if val > 255 {
+            return .None
+        }
+        out[idx] = val.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn is_all_numeric_or_hex_ip(host: str) -> bool {
+    if host.is_empty() {
+        return true
+    }
+    if host.starts_with("0x") || host.starts_with("0X") {
+        return true
+    }
+    let all_digits = true
+    let i: u64 = 0
+    while i < host.len() {
+        if !is_ascii_digit(host.byte(i)) {
+            all_digits = false
+            break
+        }
+        i += 1
+    }
+    all_digits
+}
+
+pub fn is_private_or_reserved_host(raw_host: str) -> bool {
+    let host = std.text.ascii_lower_str(raw_host.trim())
+    if host.is_empty() {
+        return true
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "metadata.google.internal"
+    {
+        return true
+    }
+    if host.contains(":") {
+        let inner = if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+            host[1..(host.len() - 1)].clone()
+        } else {
+            host.clone()
+        }
+        if inner == "::1"
+            || inner == "::"
+            || inner.starts_with("fc")
+            || inner.starts_with("fd")
+            || inner.starts_with("fe8")
+            || inner.starts_with("fe9")
+            || inner.starts_with("fea")
+            || inner.starts_with("feb")
+            || inner.starts_with("::ffff:")
+        {
+            return true
+        }
+        return false
+    }
+    if is_all_numeric_or_hex_ip(host) {
+        return true
+    }
+    if parse_ipv4_octets(host) is .Some(oct) {
+        let a = oct[0]
+        let b = oct[1]
+        if a == 0 || a == 10 || a == 127 {
+            return true
+        }
+        if a == 169 && b == 254 {
+            return true
+        }
+        if a == 172 && b >= 16 && b <= 31 {
+            return true
+        }
+        if a == 192 && b == 168 {
+            return true
+        }
+        if a == 100 && b >= 64 && b <= 127 {
+            return true
+        }
+        if a >= 224 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn normalize_and_validate_path(raw_path: str) -> str fails { PolicyError } {
+    if raw_path.is_empty() || !raw_path.starts_with("/") {
+        fail PolicyError { message: "request path must start with '/'" }
+    }
+    if has_control_or_crlf(raw_path) || raw_path.contains("\\") || raw_path.contains(" ") {
+        fail PolicyError { message: "request path contains forbidden control, space, or backslash characters" }
+    }
+    let lower = std.text.ascii_lower_str(raw_path)
+    if lower.contains("%00")
+        || lower.contains("%0a")
+        || lower.contains("%0d")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        fail PolicyError { message: "request path contains encoded traversal or control sequence" }
+    }
+    let segments = raw_path.split("/")
+    let clean: Vec<str> = []
+    for seg in segments {
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." || seg == ".." {
+            fail PolicyError { message: "request path contains dot-segment traversal" }
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        return "/"
+    }
+    let out = ""
+    for seg in clean {
+        out.push("/")
+        out.push(seg)
+    }
+    if raw_path.ends_with("/") && out.len() > 1 {
+        out.push("/")
+    }
+    out
+}
+
+pub fn parse_target_url(raw_url: str) -> ParsedTargetUrl fails { PolicyError } {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() || has_control_or_crlf(trimmed) || trimmed.contains(" ") || trimmed.contains("\\") {
+        fail PolicyError { message: "malformed target URL" }
+    }
+    let lower_prefix = if trimmed.len() >= 8 {
+        std.text.ascii_lower_str(trimmed[0..8].clone())
+    } else {
+        std.text.ascii_lower_str(trimmed.clone())
+    }
+    let (scheme, rest, default_port) = if lower_prefix.starts_with("https://") {
+        ("https", trimmed[8..trimmed.len()].clone(), 443u16)
+    } else if lower_prefix.starts_with("http://") {
+        ("http", trimmed[7..trimmed.len()].clone(), 80u16)
+    } else {
+        fail PolicyError { message: "target URL must use http:// or https://" }
+    }
+
+    if rest.is_empty() {
+        fail PolicyError { message: "target URL missing authority" }
+    }
+
+    let hash_pos = rest.find("#") catch { NotFound {} => rest.len() }
+    let no_frag = rest[0..hash_pos]
+
+    let slash_pos = no_frag.find("/") catch { NotFound {} => no_frag.len() }
+    let q_pos = no_frag.find("?") catch { NotFound {} => no_frag.len() }
+    let auth_end = std.num.min(slash_pos, q_pos)
+    let authority = no_frag[0..auth_end]
+    if authority.is_empty() {
+        fail PolicyError { message: "target URL authority is empty" }
+    }
+    // Reject userinfo (@) in authority to prevent host-spoofing bypasses (e.g. https://allowed.com@evil.com).
+    if authority.contains("@") {
+        fail PolicyError { message: "target URL authority must not contain userinfo '@'" }
+    }
+
+    let (host_raw, port) = if authority.starts_with("[") {
+        let close_br = authority.find("]") catch {
+            NotFound {} => fail PolicyError { message: "unterminated IPv6 host bracket" }
+        }
+        let h = authority[0..(close_br + 1)].clone()
+        let after = authority[(close_br + 1)..authority.len()]
+        if after.is_empty() {
+            (h, default_port)
+        } else if after.starts_with(":") {
+            let p_str = after[1..after.len()]
+            let p_val = std.num.parse_u64(p_str) catch {
+                std.Malformed { .. } => fail PolicyError { message: "invalid port in target URL" }
+                std.Overflow {} => fail PolicyError { message: "port overflow in target URL" }
+            }
+            if p_val == 0 || p_val > 65535 {
+                fail PolicyError { message: "port out of range in target URL" }
+            }
+            (h, p_val.to_u16())
+        } else {
+            fail PolicyError { message: "malformed IPv6 authority in target URL" }
+        }
+    } else {
+        let colon_pos = authority.find(":") catch { NotFound {} => authority.len() }
+        if colon_pos == authority.len() {
+            (authority.clone(), default_port)
+        } else {
+            let h = authority[0..colon_pos].clone()
+            let p_str = authority[(colon_pos + 1)..authority.len()]
+            if p_str.is_empty() || p_str.contains(":") {
+                fail PolicyError { message: "malformed host:port authority" }
+            }
+            let p_val = std.num.parse_u64(p_str) catch {
+                std.Malformed { .. } => fail PolicyError { message: "invalid port in target URL" }
+                std.Overflow {} => fail PolicyError { message: "port overflow in target URL" }
+            }
+            if p_val == 0 || p_val > 65535 {
+                fail PolicyError { message: "port out of range in target URL" }
+            }
+            (h, p_val.to_u16())
+        }
+    }
+
+    let host = std.text.ascii_lower_str(host_raw)
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        fail PolicyError { message: "invalid host in target URL" }
+    }
+
+    let remainder = no_frag[auth_end..no_frag.len()].clone()
+    let (raw_path, query) = if remainder.is_empty() {
+        ("/", "")
+    } else if remainder.starts_with("?") {
+        ("/", remainder[1..remainder.len()].clone())
+    } else {
+        let rq = remainder.find("?") catch { NotFound {} => remainder.len() }
+        if rq == remainder.len() {
+            (remainder.clone(), "")
+        } else {
+            (remainder[0..rq].clone(), remainder[(rq + 1)..remainder.len()].clone())
+        }
+    }
+
+    let normalized_path = normalize_and_validate_path(raw_path)?
+    ParsedTargetUrl {
+        scheme: scheme.clone(),
+        host: host,
+        port: port,
+        raw_path: raw_path.clone(),
+        normalized_path: normalized_path,
+        query: query.clone(),
+    }
+}
+
+pub fn host_matches_pattern(pattern_raw: str, host_raw: str) -> bool {
+    let pattern = std.text.ascii_lower_str(pattern_raw.trim())
+    let host = std.text.ascii_lower_str(host_raw.trim())
+    if pattern.is_empty() || host.is_empty() {
+        return false
+    }
+    if pattern == host {
+        return true
+    }
+    if pattern.starts_with("*.") && pattern.len() > 2 {
+        let suffix = pattern[1..pattern.len()]
+        if host.len() > suffix.len() && host.ends_with(suffix) {
+            let prefix = host[0..(host.len() - suffix.len())]
+            return !prefix.is_empty() && !prefix.ends_with(".") && !prefix.starts_with(".")
+        }
+    }
+    false
+}
+
+pub fn path_matches_prefix(prefix: str, normalized_path: str) -> bool {
+    if prefix.is_empty() || !prefix.starts_with("/") {
+        return false
+    }
+    if prefix == "/" {
+        return normalized_path.starts_with("/")
+    }
+    if prefix.ends_with("/") {
+        if normalized_path.starts_with(prefix) {
+            return true
+        }
+        let bare = prefix[0..(prefix.len() - 1)]
+        return normalized_path == bare
+    }
+    if normalized_path == prefix {
+        return true
+    }
+    if normalized_path.len() > prefix.len()
+        && normalized_path.starts_with(prefix)
+        && normalized_path.byte(prefix.len()) == 47
+    {
+        return true
+    }
+    false
+}
+
+priv fn validate_host_pattern(pattern: str, allow_wildcard: bool) fails { PolicyError } {
+    let p = pattern.trim()
+    if p.is_empty() || has_control_or_crlf(p) || p.contains("/") || p.contains("@") || p.contains(" ") {
+        fail PolicyError { message: "invalid host pattern '$pattern'" }
+    }
+    if p == "*" {
+        fail PolicyError { message: "global wildcard host '*' is forbidden in fail-closed policy" }
+    }
+    if p.contains("*") {
+        if !allow_wildcard {
+            fail PolicyError { message: "wildcard host '$pattern' is forbidden here" }
+        }
+        if !p.starts_with("*.") || p.len() <= 3 {
+            fail PolicyError { message: "wildcard host '$pattern' must have form '*.domain.tld'" }
+        }
+        let rest = p[2..p.len()]
+        if rest.contains("*") || !rest.contains(".") {
+            fail PolicyError { message: "invalid wildcard suffix in host '$pattern'" }
+        }
+    }
+}
+
+pub fn AgentPolicy.validate(p: AgentPolicy) fails { PolicyError } {
+    if p.name.trim().is_empty() || has_control_or_crlf(p.name) {
+        fail PolicyError { message: "policy.name must be non-empty without control characters" }
+    }
+    if p.default_action != .Deny {
+        fail PolicyError { message: "policy.default_action must be 'deny' (fail-closed)" }
+    }
+
+    for rule in p.egress_rules {
+        if rule.id.trim().is_empty() || has_control_or_crlf(rule.id) {
+            fail PolicyError { message: "egress rule id must be non-empty without control characters" }
+        }
+        if rule.hosts.is_empty() {
+            fail PolicyError { message: "egress rule '${rule.id}' must list at least one host" }
+        }
+        for h in rule.hosts {
+            let allow_wc = !rule.allow_private_destinations
+            validate_host_pattern(h, allow_wc)?
+        }
+        if rule.methods.is_empty() {
+            fail PolicyError { message: "egress rule '${rule.id}' must list at least one HTTP method" }
+        }
+        for m in rule.methods {
+            let up = ascii_upper_str(m.trim())
+            if !is_valid_method_token(up) {
+                fail PolicyError { message: "egress rule '${rule.id}' has invalid HTTP method '$m'" }
+            }
+        }
+        if rule.path_prefixes.is_empty() {
+            fail PolicyError { message: "egress rule '${rule.id}' must list at least one path prefix" }
+        }
+        for pref in rule.path_prefixes {
+            let _ = normalize_and_validate_path(pref)?
+        }
+        for port in rule.ports {
+            if port == 0 {
+                fail PolicyError { message: "egress rule '${rule.id}' contains invalid port 0" }
+            }
+        }
+    }
+
+    let seen_vars: Vec<str> = []
+    for sb in p.secret_bindings {
+        if !is_valid_env_var(sb.env_var) {
+            fail PolicyError { message: "invalid secret binding env_var '${sb.env_var}'" }
+        }
+        for prev in seen_vars {
+            if prev == sb.env_var {
+                fail PolicyError { message: "duplicate secret binding for env_var '${sb.env_var}'" }
+            }
+        }
+        seen_vars.push(sb.env_var.clone())
+
+        if !is_valid_header_name(sb.inject_header) {
+            fail PolicyError { message: "invalid secret inject_header '${sb.inject_header}'" }
+        }
+        if has_control_or_crlf(sb.inject_scheme) {
+            fail PolicyError { message: "secret inject_scheme must not contain control characters" }
+        }
+        if sb.allowed_hosts.is_empty() {
+            fail PolicyError { message: "secret binding '${sb.env_var}' must list at least one allowed_host" }
+        }
+        for h in sb.allowed_hosts {
+            validate_host_pattern(h, false)?
+        }
+        if sb.allowed_path_prefixes.is_empty() {
+            fail PolicyError { message: "secret binding '${sb.env_var}' must list at least one allowed_path_prefix" }
+        }
+        for pref in sb.allowed_path_prefixes {
+            let _ = normalize_and_validate_path(pref)?
+        }
+    }
+
+    for rp in p.filesystem.allow_read {
+        if rp.is_empty() || !rp.starts_with("/") || has_control_or_crlf(rp) {
+            fail PolicyError { message: "invalid filesystem.allow_read path '$rp'" }
+        }
+    }
+    for wp in p.filesystem.allow_write {
+        if wp.is_empty() || !wp.starts_with("/") || has_control_or_crlf(wp) {
+            fail PolicyError { message: "invalid filesystem.allow_write path '$wp'" }
+        }
+    }
+    for dp in p.filesystem.deny_paths {
+        if dp.is_empty() || !dp.starts_with("/") || has_control_or_crlf(dp) {
+            fail PolicyError { message: "invalid filesystem.deny_paths entry '$dp'" }
+        }
+    }
+}
+
+priv fn rule_matches(rule: EgressRule, method_up: str, parsed: ParsedTargetUrl) -> bool {
+    let host_ok = for h in rule.hosts {
+        if host_matches_pattern(h, parsed.host) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !host_ok {
+        return false
+    }
+
+    if !rule.ports.is_empty() {
+        let port_ok = for p in rule.ports {
+            if p == parsed.port {
+                break true
+            }
+        } else {
+            false
+        }
+        if !port_ok {
+            return false
+        }
+    }
+
+    let method_ok = for m in rule.methods {
+        if ascii_upper_str(m.trim()) == method_up {
+            break true
+        }
+    } else {
+        false
+    }
+    if !method_ok {
+        return false
+    }
+
+    for pref in rule.path_prefixes {
+        if path_matches_prefix(pref, parsed.normalized_path) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AgentPolicy.evaluate_egress(
+    p: AgentPolicy,
+    method: str,
+    raw_url: str,
+) -> EgressDecision {
+    let method_up = ascii_upper_str(method.trim())
+    if !is_valid_method_token(method_up) || method_up == "CONNECT" || method_up == "TRACE" {
+        return EgressDecision {
+            allowed: false,
+            kind: .DenyUnsafeMethod,
+            matched_rule_id: "",
+            host: "",
+            port: 0,
+            normalized_path: "",
+            reason: "HTTP method '$method' is not permitted by L7 policy",
+        }
+    }
+
+    let parsed = match try parse_target_url(raw_url) {
+        .Ok(u) => u
+        .Err(PolicyError { message }) => {
+            let kind: EgressDecisionKind = if message.contains("traversal") {
+                .DenyPathTraversal
+            } else {
+                .DenyMalformedUrl
+            }
+            return EgressDecision {
+                allowed: false,
+                kind: kind,
+                matched_rule_id: "",
+                host: "",
+                port: 0,
+                normalized_path: "",
+                reason: message,
+            }
+        }
+    }
+
+    for rule in p.egress_rules {
+        if rule.action == .Deny && rule_matches(rule, method_up, parsed) {
+            return EgressDecision {
+                allowed: false,
+                kind: .DenyRule,
+                matched_rule_id: rule.id.clone(),
+                host: parsed.host,
+                port: parsed.port,
+                normalized_path: parsed.normalized_path,
+                reason: "explicitly denied by rule '${rule.id}'",
+            }
+        }
+    }
+
+    let is_priv = is_private_or_reserved_host(parsed.host)
+    for rule in p.egress_rules {
+        if rule.action == .Allow && rule_matches(rule, method_up, parsed) {
+            if is_priv && !rule.allow_private_destinations {
+                return EgressDecision {
+                    allowed: false,
+                    kind: .DenyPrivateDestination,
+                    matched_rule_id: rule.id.clone(),
+                    host: parsed.host,
+                    port: parsed.port,
+                    normalized_path: parsed.normalized_path,
+                    reason: "destination '${parsed.host}' is private/reserved and rule '${rule.id}' disallows private destinations",
+                }
+            }
+            return EgressDecision {
+                allowed: true,
+                kind: .Allow,
+                matched_rule_id: rule.id.clone(),
+                host: parsed.host,
+                port: parsed.port,
+                normalized_path: parsed.normalized_path,
+                reason: "allowed by rule '${rule.id}'",
+            }
+        }
+    }
+
+    if is_priv {
+        return EgressDecision {
+            allowed: false,
+            kind: .DenyPrivateDestination,
+            matched_rule_id: "",
+            host: parsed.host,
+            port: parsed.port,
+            normalized_path: parsed.normalized_path,
+            reason: "destination '${parsed.host}' is private/reserved and denied by default",
+        }
+    }
+
+    EgressDecision {
+        allowed: false,
+        kind: .DenyDefault,
+        matched_rule_id: "",
+        host: parsed.host,
+        port: parsed.port,
+        normalized_path: parsed.normalized_path,
+        reason: "no allow rule matched ${method_up} ${parsed.host}:${parsed.port}${parsed.normalized_path}",
+    }
+}
+
+priv fn find_entry(entries: [toml.Entry], key: str) -> Option<toml.Value> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn get_table_entries(entries: [toml.Entry], key: str) -> Vec<toml.Entry> {
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Table { entries: sub } {
+            return sub
+        }
+    }
+    []
+}
+
+priv fn get_str(entries: [toml.Entry], key: str, fallback: str) -> str {
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Str { v: s } {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+priv fn get_bool(entries: [toml.Entry], key: str, fallback: bool) -> bool {
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Bool { v: b } {
+            return b
+        }
+    }
+    fallback
+}
+
+priv fn get_str_list(entries: [toml.Entry], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Array { items } {
+            for item in items {
+                if item is .Str { v: s } {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn get_u16_list(entries: [toml.Entry], key: str) -> Vec<u16> fails { PolicyError } {
+    let out: Vec<u16> = []
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Array { items } {
+            for item in items {
+                if item is .Int { v: n } {
+                    if n <= 0 || n > 65535 {
+                        fail PolicyError { message: "port $n out of valid range 1..65535" }
+                    }
+                    out.push(n.to_u16())
+                } else {
+                    fail PolicyError { message: "ports array must contain integers" }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_action(raw: str) -> PolicyAction fails { PolicyError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "allow" => .Allow
+        "deny" => .Deny
+        _ => fail PolicyError { message: "invalid policy action '$raw' (expected allow|deny)" }
+    }
+}
+
+pub fn parse_policy_toml(text: str) -> AgentPolicy fails { PolicyError } {
+    let doc = toml.parse(text) catch {
+        toml.Error { .. } => fail PolicyError { message: "failed to parse agent policy TOML syntax" }
+    }
+    let root_entries: Vec<toml.Entry> = match doc {
+        .Table { entries } => entries
+        _ => fail PolicyError { message: "policy TOML root must be a table" }
+    }
+
+    let pol = get_table_entries(root_entries.view_of(), "policy")
+    if pol.is_empty() {
+        fail PolicyError { message: "missing required [policy] table" }
+    }
+
+    let name = get_str(pol.view_of(), "name", "")
+    let default_action = parse_action(get_str(pol.view_of(), "default_action", "deny"))?
+    let require_proxy_only_egress = get_bool(pol.view_of(), "require_proxy_only_egress", true)
+    let redact_response_secrets = get_bool(pol.view_of(), "redact_response_secrets", true)
+
+    let egress_rules: Vec<EgressRule> = []
+    if find_entry(pol.view_of(), "egress") is .Some(ev) {
+        if ev is .Array { items } {
+            for item in items {
+                if item is .Table { entries: re } {
+                    let methods_raw = get_str_list(re.view_of(), "methods")
+                    let methods_up: Vec<str> = []
+                    for m in methods_raw {
+                        methods_up.push(ascii_upper_str(m.trim()))
+                    }
+                    egress_rules.push(EgressRule {
+                        id: get_str(re.view_of(), "id", ""),
+                        action: parse_action(get_str(re.view_of(), "action", "allow"))?,
+                        hosts: get_str_list(re.view_of(), "hosts"),
+                        ports: get_u16_list(re.view_of(), "ports")?,
+                        methods: move methods_up,
+                        path_prefixes: get_str_list(re.view_of(), "path_prefixes"),
+                        allow_private_destinations: get_bool(re.view_of(), "allow_private_destinations", false),
+                    })
+                }
+            }
+        }
+    }
+
+    let secret_bindings: Vec<SecretBinding> = []
+    if find_entry(pol.view_of(), "secrets") is .Some(sv) {
+        if sv is .Array { items } {
+            for item in items {
+                if item is .Table { entries: se } {
+                    secret_bindings.push(SecretBinding {
+                        env_var: get_str(se.view_of(), "env_var", ""),
+                        inject_header: get_str(se.view_of(), "inject_header", ""),
+                        inject_scheme: get_str(se.view_of(), "inject_scheme", ""),
+                        allowed_hosts: get_str_list(se.view_of(), "allowed_hosts"),
+                        allowed_path_prefixes: get_str_list(se.view_of(), "allowed_path_prefixes"),
+                    })
+                }
+            }
+        }
+    }
+
+    let fs_entries = get_table_entries(pol.view_of(), "filesystem")
+    let filesystem = FilesystemPolicy {
+        read_only_rootfs: get_bool(fs_entries.view_of(), "read_only_rootfs", true),
+        allow_read: get_str_list(fs_entries.view_of(), "allow_read"),
+        allow_write: get_str_list(fs_entries.view_of(), "allow_write"),
+        deny_paths: get_str_list(fs_entries.view_of(), "deny_paths"),
+    }
+
+    let policy = AgentPolicy {
+        name: name,
+        default_action: default_action,
+        require_proxy_only_egress: require_proxy_only_egress,
+        redact_response_secrets: redact_response_secrets,
+        egress_rules: move egress_rules,
+        secret_bindings: move secret_bindings,
+        filesystem: move filesystem,
+    }
+    policy.validate()?
+    policy
+}

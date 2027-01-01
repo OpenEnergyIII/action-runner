@@ -3,7 +3,7 @@ namespace acr_cli
 priv fn spoke_usage_text() -> str {
     """
 USAGE:
-  acr spoke [--config <spoke.toml>] [--hub <url>] [--node-id <id>] [--cluster <id>] [--driver <id>] [--labels <csv>] [--work-root <dir>] [--runner-cmd <cmd>] [--ledger-db <path>] [--join-token <json_or_path>] [--strict-vm <true|false>] [--poll-ms <ms>] [--once] [--once-idle] [--dry-run]
+  acr spoke [--config <spoke.toml>] [--hub <url>] [--node-id <id>] [--cluster <id>] [--driver <id>] [--labels <csv>] [--work-root <dir>] [--runner-cmd <cmd>] [--ledger-db <path>] [--join-token <json_or_path>] [--strict-vm <true|false>] [--policy-file <path>] [--openshell-bin <path>] [--poll-ms <ms>] [--once] [--once-idle] [--dry-run]
 """
 }
 
@@ -128,7 +128,18 @@ pub fn build_spoke_driver(
             .Ok(("systemd_nspawn", acr_sandbox.UnifiedDriver.SystemdNspawn { driver: move drv }, strict_vm))
         }
         "openshell" => {
-            let drv = acr_sandbox.OpenShellDriver.new(std.path.join(work_root, "openshell"))
+            let os_bin = if cfg.agent_policy.openshell_binary.trim().is_empty() {
+                "openshell"
+            } else {
+                cfg.agent_policy.openshell_binary.trim()
+            }
+            let drv = acr_sandbox.OpenShellDriver {
+                binary: os_bin,
+                policy_dir: std.path.join(work_root, "openshell"),
+                base_policy_path: "",
+                agent_policy: .None,
+                placeholder_env: [],
+            }
             let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
             .Ok(("openshell", acr_sandbox.UnifiedDriver.OpenShell { driver: move drv }, strict_vm))
         }
@@ -397,7 +408,25 @@ pub fn execute_spoke_launch_lease(
         ephemeral_disk_path: std.path.join(work_root, pre_instance_id),
     })?
 
-    let start_res = try driver.create_and_start(spec)
+    let effective_driver = match driver {
+        .OpenShell { driver: os_drv } => {
+            let next_drv = os_drv.clone()
+            if next_drv.agent_policy is .Some(pol) {
+                let minted: Vec<acr_policy.PlaceholderEnvVar> = []
+                for sb in pol.secret_bindings {
+                    minted.push(acr_policy.PlaceholderEnvVar {
+                        env_var: sb.env_var.clone(),
+                        placeholder: acr_policy.mint_placeholder(cmd.job_id, cmd.generation, sb.env_var),
+                    })
+                }
+                next_drv.placeholder_env = move minted
+            }
+            acr_sandbox.UnifiedDriver.OpenShell { driver: move next_drv }
+        }
+        other => other
+    }
+
+    let start_res = try effective_driver.create_and_start(spec)
     let handle = match move start_res {
         .Ok(h) => move h
         .Err(sb_err) => {
@@ -639,12 +668,37 @@ pub fn run_spoke(args: [str]) -> u8
             cfg.sandbox.driver = drv_ov.trim()
         }
     }
+    if find_flag_value(args, "--openshell-bin") is .Some(osb) {
+        if !osb.trim().is_empty() {
+            cfg.agent_policy.openshell_binary = osb.trim()
+        }
+    }
+    if find_flag_value(args, "--policy-file") is .Some(pf) {
+        if !pf.trim().is_empty() {
+            cfg.agent_policy.policy_file = pf.trim()
+            cfg.agent_policy.enabled = true
+        }
+    }
 
     cfg.validate() catch {
         acr_config.ConfigError { message } => {
             std.sys.Stdio.eprintln("config validation error: $message")
             return 2
         }
+    }
+
+    let loaded_agent_policy: Option<acr_policy.AgentPolicy> = if cfg.agent_policy.enabled
+        && !cfg.agent_policy.policy_file.trim().is_empty()
+    {
+        match try acr_config.load_policy_file(cfg.agent_policy.policy_file) {
+            .Ok(p) => .Some(move p)
+            .Err(acr_config.ConfigError { message }) => {
+                std.sys.Stdio.eprintln("agent policy error: $message")
+                return 2
+            }
+        }
+    } else {
+        .None
     }
 
     let strict_vm_override: Option<bool> = if find_flag_value(args, "--strict-vm") is .Some(raw_sv) {
@@ -681,7 +735,7 @@ pub fn run_spoke(args: [str]) -> u8
     let once_idle = has_flag(args, "--once-idle")
 
     let probe = acr_sandbox.probe_local_host()
-    let (driver_id, driver, strict_vm) = match build_spoke_driver(
+    let (driver_id, base_driver, strict_vm) = match build_spoke_driver(
         cfg.sandbox.driver,
         cfg,
         probe,
@@ -694,6 +748,14 @@ pub fn run_spoke(args: [str]) -> u8
             std.sys.Stdio.eprintln(msg)
             return 2
         }
+    }
+    let driver = match move base_driver {
+        .OpenShell { driver: os_drv } => {
+            let next_drv = move os_drv
+            next_drv.agent_policy = move loaded_agent_policy
+            acr_sandbox.UnifiedDriver.OpenShell { driver: move next_drv }
+        }
+        other => move other
     }
 
     if has_flag(args, "--dry-run") {

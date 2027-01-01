@@ -60,3 +60,124 @@ hub_force_reclaim_timeout_secs = 30
     let ok = (try parse_toml(bad)).is_ok()
     assert !ok
 }
+
+test "agent_policy defaults to disabled zero-overhead and parses native_proxy and openshell modes" {
+    let def_cfg = AcrConfig.default_solo()
+    assert !def_cfg.agent_policy.enabled
+    assert def_cfg.agent_policy.mode == "native_proxy"
+    assert def_cfg.agent_policy.policy_file == ""
+    assert def_cfg.agent_policy.proxy_listen == "127.0.0.1:18080"
+    assert def_cfg.agent_policy.openshell_binary == "openshell"
+    assert def_cfg.agent_policy.audit_log_path == ""
+    def_cfg.validate()?
+
+    let native_raw = """
+[node]
+mode = "solo"
+cluster_id = "c-agent"
+node_id = "n-agent"
+
+[agent_policy]
+enabled = true
+mode = "native_proxy"
+policy_file = "/etc/acr/agent-policy.toml"
+proxy_listen = "169.254.1.1:18080"
+audit_log_path = "/var/log/acr/policy-audit.jsonl"
+"""
+    let native_cfg = parse_toml(native_raw)?
+    assert native_cfg.agent_policy.enabled
+    assert native_cfg.agent_policy.mode == "native_proxy"
+    assert native_cfg.agent_policy.policy_file == "/etc/acr/agent-policy.toml"
+    assert native_cfg.agent_policy.proxy_listen == "169.254.1.1:18080"
+    assert native_cfg.agent_policy.openshell_binary == "openshell"
+    assert native_cfg.agent_policy.audit_log_path == "/var/log/acr/policy-audit.jsonl"
+
+    let openshell_raw = """
+[node]
+mode = "spoke"
+cluster_id = "c-agent"
+node_id = "n-os"
+
+[agent_policy]
+enabled = true
+mode = "openshell"
+policy_file = "/etc/acr/openshell-policy.toml"
+proxy_listen = ""
+openshell_binary = "/usr/local/bin/openshell"
+"""
+    let os_cfg = parse_toml(openshell_raw)?
+    assert os_cfg.agent_policy.enabled
+    assert os_cfg.agent_policy.mode == "openshell"
+    assert os_cfg.agent_policy.policy_file == "/etc/acr/openshell-policy.toml"
+    assert os_cfg.agent_policy.openshell_binary == "/usr/local/bin/openshell"
+}
+
+test "agent_policy validation rejects invalid mode, missing policy_file, or empty proxy_listen" {
+    let bad_mode = """
+[agent_policy]
+enabled = true
+mode = "unmediated"
+policy_file = "/etc/acr/agent-policy.toml"
+"""
+    assert (try parse_toml(bad_mode)).is_err()
+
+    let missing_file = """
+[agent_policy]
+enabled = true
+mode = "native_proxy"
+policy_file = "   "
+"""
+    assert (try parse_toml(missing_file)).is_err()
+
+    let empty_listen = """
+[agent_policy]
+enabled = true
+mode = "native_proxy"
+policy_file = "/etc/acr/agent-policy.toml"
+proxy_listen = ""
+"""
+    assert (try parse_toml(empty_listen)).is_err()
+
+    let disabled_invalid_fields = """
+[agent_policy]
+enabled = false
+mode = "native_proxy"
+policy_file = ""
+proxy_listen = ""
+"""
+    assert (try parse_toml(disabled_invalid_fields)).is_ok()
+}
+
+test "load_policy_file parses valid policy TOML and rejects invalid or missing policy files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("acr-cfg-pol-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let valid_path = tmp.join("valid-policy.toml")?
+        std.sys.write_text(valid_path, """
+[policy]
+name = "pr-reviewer"
+default_action = "deny"
+
+[[policy.egress]]
+id = "anthropic-api"
+action = "allow"
+hosts = ["api.anthropic.com"]
+ports = [443]
+methods = ["POST"]
+path_prefixes = ["/v1/messages"]
+""")?
+        let pol = load_policy_file(valid_path)?
+        assert pol.name == "pr-reviewer"
+        assert pol.egress_rules.len() == 1
+
+        let invalid_path = tmp.join("bad-policy.toml")?
+        std.sys.write_text(invalid_path, """
+[policy]
+name = "open-all"
+default_action = "allow"
+""")?
+        assert (try load_policy_file(invalid_path)).is_err()
+        assert (try load_policy_file(tmp.join("does-not-exist.toml")?)).is_err()
+    }
+}

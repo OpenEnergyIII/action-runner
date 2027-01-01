@@ -1190,6 +1190,8 @@ pub fn IncusDriver.create_and_start(
         deny_tailscale_cgnat: spec.egress_fence.deny_tailscale_cgnat,
         deny_cloud_metadata: spec.egress_fence.deny_cloud_metadata,
         allow_endpoints: spec.egress_fence.allow_endpoints.clone(),
+        proxy_only: spec.egress_fence.proxy_only,
+        proxy_endpoint: spec.egress_fence.proxy_endpoint.clone(),
     }
     write_plain_file("incus", nft_path, render_nftables_egress_fence(eff_fence))?
 
@@ -1558,11 +1560,76 @@ pub fn render_openshell_policy_yaml(spec: SandboxSpec) -> str {
     out
 }
 
+pub fn render_openshell_policy_with_agent_policy(
+    spec: SandboxSpec,
+    policy: acr_policy.AgentPolicy,
+) -> str fails { SandboxError } {
+    let opts = acr_policy.OpenShellCompileOptions {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        deny_rfc1918: spec.egress_fence.deny_rfc1918,
+        deny_tailscale_cgnat: spec.egress_fence.deny_tailscale_cgnat,
+        deny_cloud_metadata: spec.egress_fence.deny_cloud_metadata,
+        cache_url: spec.cache_url.clone(),
+        extra_allow_endpoints: spec.egress_fence.allow_endpoints.clone(),
+    }
+    acr_policy.compile_openshell_policy_yaml(policy, opts) catch {
+        acr_policy.PolicyError { message } => fail SandboxError {
+            driver: "openshell",
+            message: "failed to compile OpenShell policy: $message",
+        }
+    }
+}
+
+priv fn is_valid_sandbox_env_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Invariant P1: sandbox CLI --env values must be opaque acr_ph_ placeholders so raw secrets never enter guest args.
+priv fn validate_placeholder_env_entry(ev: acr_policy.PlaceholderEnvVar) fails { SandboxError } {
+    if !is_valid_sandbox_env_name(ev.env_var) {
+        fail SandboxError {
+            driver: "openshell",
+            message: "invalid placeholder env_var name '${ev.env_var}'",
+        }
+    }
+    if !ev.placeholder.starts_with(acr_policy.PLACEHOLDER_PREFIX)
+        || ev.placeholder.len() <= acr_policy.PLACEHOLDER_PREFIX.len()
+        || acr_policy.has_control_or_crlf(ev.placeholder)
+    {
+        fail SandboxError {
+            driver: "openshell",
+            message: "refused sandbox env '${ev.env_var}': value does not start with '${acr_policy.PLACEHOLDER_PREFIX}' placeholder prefix",
+        }
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct OpenShellDriver {
     pub binary: str = "openshell",
     pub policy_dir: str = "/run/acr/openshell",
     pub base_policy_path: str = "",
+    pub agent_policy: Option<acr_policy.AgentPolicy> = .None,
+    pub placeholder_env: Vec<acr_policy.PlaceholderEnvVar> = [],
 }
 
 pub fn OpenShellDriver.new(policy_dir: str) -> OpenShellDriver {
@@ -1570,6 +1637,8 @@ pub fn OpenShellDriver.new(policy_dir: str) -> OpenShellDriver {
         binary: "openshell",
         policy_dir: policy_dir.clone(),
         base_policy_path: "",
+        agent_policy: .None,
+        placeholder_env: [],
     }
 }
 
@@ -1578,15 +1647,15 @@ pub fn OpenShellDriver.capabilities(_d: OpenShellDriver) -> DriverCapabilities {
 }
 
 pub fn OpenShellDriver.build_create_args(
-    _d: OpenShellDriver,
+    d: OpenShellDriver,
     spec: SandboxSpec,
     sandbox_name: str,
     policy_yaml_path: str,
     jit_file_path: str,
-) -> Vec<str> {
+) -> Vec<str> fails { SandboxError } {
     let cpus = format_cpu_units(spec.resources.cpu_milli)
     let mem_mb = mem_mb_for(spec.resources.mem_mb)
-    [
+    let args: Vec<str> = [
         "sandbox",
         "create",
         "--name",
@@ -1609,8 +1678,14 @@ pub fn OpenShellDriver.build_create_args(
         "ACR_JIT_FILE=/run/secrets/acr_jit",
         "--env",
         "ACR_CACHE_URL=${spec.cache_url}",
-        spec.image_ref.clone(),
     ]
+    for ev in d.placeholder_env {
+        validate_placeholder_env_entry(ev)?
+        args.push("--env")
+        args.push("${ev.env_var}=${ev.placeholder}")
+    }
+    args.push(spec.image_ref.clone())
+    args
 }
 
 pub fn OpenShellDriver.build_delete_args(sandbox_name: str) -> Vec<str> {
@@ -1638,21 +1713,41 @@ pub fn OpenShellDriver.create_and_start(
     let base_id = build_instance_id("openshell", spec.job_id, spec.generation)?
     let sandbox_name = "acr-$base_id"
     let inst_dir = std.path.join(d.policy_dir, sandbox_name)
-    ensure_private_dir("openshell", d.policy_dir, inst_dir)?
-
     let jit_path = std.path.join(inst_dir, "jit.secret")
-    write_secret_file_0600("openshell", jit_path, spec.jit_config_redacted.expose().to_owned())?
 
-    let policy_path = if !d.base_policy_path.is_empty() {
+    let compiled_policy_opt: Option<str> = if d.agent_policy is .Some(pol) {
+        pol.validate() catch {
+            acr_policy.PolicyError { message } => fail SandboxError {
+                driver: "openshell",
+                message: "agent policy validation failed: $message",
+            }
+        }
+        .Some(render_openshell_policy_with_agent_policy(spec, pol)?)
+    } else {
+        .None
+    }
+
+    let policy_path = if compiled_policy_opt.is_some() {
+        std.path.join(inst_dir, "policy.yaml")
+    } else if !d.base_policy_path.is_empty() {
         d.base_policy_path.clone()
     } else {
-        let generated = std.path.join(inst_dir, "policy.yaml")
-        write_plain_file("openshell", generated, render_openshell_policy_yaml(spec))?
-        generated
+        std.path.join(inst_dir, "policy.yaml")
+    }
+
+    let create_args = d.build_create_args(spec, sandbox_name, policy_path, jit_path)?
+
+    ensure_private_dir("openshell", d.policy_dir, inst_dir)?
+    write_secret_file_0600("openshell", jit_path, spec.jit_config_redacted.expose().to_owned())?
+
+    if compiled_policy_opt is .Some(yaml_text) {
+        write_plain_file("openshell", policy_path, yaml_text)?
+    } else if d.base_policy_path.is_empty() {
+        write_plain_file("openshell", policy_path, render_openshell_policy_yaml(spec))?
     }
 
     let cmd = std.sys.command(d.binary)
-    cmd.args = d.build_create_args(spec, sandbox_name, policy_path, jit_path)
+    cmd.args = create_args
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { .. } => {
             remove_path_idempotent(inst_dir)

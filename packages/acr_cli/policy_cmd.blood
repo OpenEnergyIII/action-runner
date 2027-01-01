@@ -1,0 +1,296 @@
+namespace acr_cli
+
+priv fn policy_usage_text() -> str {
+    """
+USAGE:
+  acr policy validate --file <policy.toml>
+  acr policy test --file <policy.toml> --method <METHOD> --url <URL> [--secret <ENV_VAR>] [--json] [--enforce]
+  acr policy compile-openshell --file <policy.toml> --job <id> [--gen <n>] [--cache-url <url>] [--allow <endpoint>]
+  acr policy proxy --file <policy.toml> --listen <host:port> --job <id> [--gen <n>] [--spoke <id>] [--secret-env NAME=VALUE] [--secret-from-env NAME] [--audit-log <path>] [--max-requests <n>] [--dry-run]
+"""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PolicyTestJsonOutput {
+    pub allowed: bool,
+    pub kind: acr_policy.EgressDecisionKind,
+    pub matched_rule_id: str,
+    pub host: str,
+    pub port: u16,
+    pub normalized_path: str,
+    pub secret_var: str,
+    pub secret_authorized: bool,
+    pub reason: str,
+}
+
+priv fn collect_raw_flag_values(args: [str], flag: str) -> Vec<str> {
+    let eq_prefix = "$flag="
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == flag {
+            if i + 1 < args.len() {
+                out.push(args[i + 1].clone())
+                i += 2
+                continue
+            }
+        } else if a.starts_with(eq_prefix) {
+            out.push(a[eq_prefix.len()..a.len()].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn read_policy_from_flag(args: [str]) -> Result<acr_policy.AgentPolicy, str> needs { std.sys.Fs } {
+    let .Some(path) = find_flag_value(args, "--file") else {
+        return .Err("missing required --file <policy.toml>")
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read policy file '$path'")
+        std.Malformed { .. } => return .Err("policy file '$path' is not valid UTF-8")
+    }
+    match try acr_policy.parse_policy_toml(text) {
+        .Ok(p) => .Ok(move p)
+        .Err(acr_policy.PolicyError { message }) => .Err(message)
+    }
+}
+
+priv fn run_policy_validate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pol = match read_policy_from_flag(args) {
+        .Ok(p) => move p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("INVALID POLICY: $msg")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(
+        "policy valid: name=${pol.name}, egress_rules=${pol.egress_rules.len()}, secret_bindings=${pol.secret_bindings.len()}, proxy_only=${pol.require_proxy_only_egress}, redact_responses=${pol.redact_response_secrets}\n",
+    )?
+    0
+}
+
+priv fn run_policy_test(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pol = match read_policy_from_flag(args) {
+        .Ok(p) => move p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("INVALID POLICY: $msg")
+            return 1
+        }
+    }
+    let method = find_flag_value(args, "--method") ?? "GET"
+    let .Some(url) = find_flag_value(args, "--url") else {
+        std.sys.Stdio.eprintln("acr policy test requires --url <URL>")
+        return 2
+    }
+    let secret_var = find_flag_value(args, "--secret") ?? ""
+    let dec = pol.evaluate_egress(method, url)
+    let secret_ok = if secret_var.is_empty() {
+        false
+    } else {
+        pol.is_secret_authorized_for(secret_var, method, url)
+    }
+
+    if has_flag(args, "--json") {
+        let dto = PolicyTestJsonOutput {
+            allowed: dec.allowed,
+            kind: dec.kind,
+            matched_rule_id: dec.matched_rule_id.clone(),
+            host: dec.host.clone(),
+            port: dec.port,
+            normalized_path: dec.normalized_path.clone(),
+            secret_var: secret_var.clone(),
+            secret_authorized: secret_ok,
+            reason: dec.reason.clone(),
+        }
+        let encoded = std.json.encode(dto)
+        std.sys.Stdio.write_out("$encoded\n")?
+    } else {
+        let verdict = if dec.allowed { "ALLOW" } else { "DENY" }
+        std.sys.Stdio.write_out(
+            "$verdict rule=${dec.matched_rule_id} host=${dec.host}:${dec.port} path=${dec.normalized_path} secret_authorized=$secret_ok reason=${dec.reason}\n",
+        )?
+    }
+
+    if has_flag(args, "--enforce") {
+        if !dec.allowed {
+            return 3
+        }
+        if !secret_var.is_empty() && !secret_ok {
+            return 3
+        }
+    }
+    0
+}
+
+priv fn run_policy_compile_openshell(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pol = match read_policy_from_flag(args) {
+        .Ok(p) => move p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("INVALID POLICY: $msg")
+            return 1
+        }
+    }
+    let job_id = find_flag_value(args, "--job") ?? "preview-job"
+    let generation = match parse_u64_flag(args, "--gen", 1u64) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let cache_url = find_flag_value(args, "--cache-url") ?? ""
+    let allows = find_all_flag_values(args, "--allow")
+    let opts = acr_policy.OpenShellCompileOptions {
+        job_id: job_id,
+        generation: generation,
+        cache_url: cache_url,
+        extra_allow_endpoints: allows,
+    }
+    let yaml = match try acr_policy.compile_openshell_policy_yaml(pol, opts) {
+        .Ok(y) => move y
+        .Err(acr_policy.PolicyError { message }) => {
+            std.sys.Stdio.eprintln("COMPILE ERROR: $message")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(yaml)?
+    0
+}
+
+priv fn run_policy_proxy(args: [str]) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let pol = match read_policy_from_flag(args) {
+        .Ok(p) => move p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("INVALID POLICY: $msg")
+            return 1
+        }
+    }
+    let listen_raw = find_flag_value(args, "--listen") ?? "127.0.0.1:18080"
+    let job_id = find_flag_value(args, "--job") ?? "agent-job-1"
+    let spoke_id = find_flag_value(args, "--spoke") ?? "local-spoke"
+    let audit_log_path = find_flag_value(args, "--audit-log") ?? ""
+    let generation = match parse_u64_flag(args, "--gen", 1u64) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let max_requests = match parse_u64_flag(args, "--max-requests", 0u64) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+
+    let host_secrets: Vec<(str, str)> = []
+    for raw_pair in collect_raw_flag_values(args, "--secret-env") {
+        let eq_pos = raw_pair.find("=") catch {
+            NotFound {} => {
+                std.sys.Stdio.eprintln("--secret-env must have format NAME=VALUE")
+                return 2
+            }
+        }
+        let k = raw_pair[0..eq_pos].trim()
+        let v = raw_pair[(eq_pos + 1)..raw_pair.len()]
+        host_secrets.push((k.clone(), v.clone()))
+    }
+    for env_name in collect_raw_flag_values(args, "--secret-from-env") {
+        let clean = env_name.trim()
+        let .Some(val) = std.sys.Env.var(clean) else {
+            std.sys.Stdio.eprintln("host environment variable '$clean' not set for --secret-from-env")
+            return 1
+        }
+        host_secrets.push((clean.clone(), val))
+    }
+
+    let session = match try acr_policy.LeasePolicySession.mint(
+        job_id,
+        generation,
+        spoke_id,
+        move pol,
+        host_secrets.view_of(),
+    ) {
+        .Ok(s) => move s
+        .Err(acr_policy.PolicyError { message }) => {
+            std.sys.Stdio.eprintln("POLICY SESSION ERROR: $message")
+            return 1
+        }
+    }
+
+    let placeholders = session.sandbox_env_placeholders()
+    if has_flag(args, "--dry-run") {
+        std.sys.Stdio.write_out(
+            "acr policy proxy dry-run ok (job=${session.job_id}, gen=${session.generation}, policy=${session.policy.name}, placeholders=${placeholders.len()})\n",
+        )?
+        for ph in placeholders {
+            std.sys.Stdio.write_out("ACR_PLACEHOLDER ${ph.env_var}=${ph.placeholder}\n")?
+        }
+        return 0
+    }
+
+    let (bind_host, listen_addr) = match parse_hub_listen_addr(listen_raw) {
+        .Ok(pair) => move pair
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+
+    if !audit_log_path.trim().is_empty() {
+        ensure_parent_dir(audit_log_path)
+    }
+
+    let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener)?
+
+    let policy_name = session.policy.name.clone()
+    let session_job = session.job_id.clone()
+    let session_gen = session.generation
+
+    let handler = acr_net.PolicyProxyHandler.new(move session, audit_log_path, max_requests)
+    let shared = std.sync.Shared.new_mutex<acr_net.PolicyProxyHandler>(move handler)
+    defer std.sync.Shared.release_mutex(move shared)
+
+    for ph in placeholders {
+        std.sys.Stdio.write_out("ACR_PLACEHOLDER ${ph.env_var}=${ph.placeholder}\n")?
+    }
+    std.sys.Stdio.write_out(
+        "acr policy proxy listening on http://$bind_host:$actual_port (job=$session_job, gen=$session_gen, policy=$policy_name)\n",
+    )?
+
+    acr_net.serve_policy_proxy_on(
+        listener,
+        shared,
+        http.Config { max_body: acr_net.POLICY_PROXY_MAX_BODY_BYTES },
+        128u64,
+        100u64,
+    )?
+    0
+}
+
+pub fn run_policy(args: [str]) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if args.is_empty() || has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out("${policy_usage_text()}\n")?
+        return 0
+    }
+    let sub_args: [str] = if args.len() > 1 { args[1..args.len()] } else { args[0..0] }
+    match args[0] {
+        "validate" => run_policy_validate(sub_args)?
+        "test" => run_policy_test(sub_args)?
+        "compile-openshell" => run_policy_compile_openshell(sub_args)?
+        "proxy" => run_policy_proxy(sub_args)?
+        other => {
+            std.sys.Stdio.eprintln("unknown policy subcommand '$other'\n${policy_usage_text()}")
+            2
+        }
+    }
+}

@@ -14,7 +14,8 @@ USAGE:
   acr spoke [--config <spoke.toml>] Start live outbound-only Spoke worker daemon with local crash ledger
   acr ctl <subcommand>              Operator control CLI (status, spoke ls|drain|undrain|evict, job cancel, enqueue)
   acr pki <subcommand>              Cluster Ed25519 PKI & signed token CLI (init, issue-join-token, verify-token)
-  acr egress-fence --bridge <iface> Render fail-closed nftables CI egress isolation ruleset
+  acr policy <subcommand>           AI-agent L7 policy & secret mediation CLI (validate, test, compile-openshell, proxy)
+  acr egress-fence --bridge <iface> Render fail-closed nftables CI egress isolation ruleset (--proxy-only supported)
   acr --version                     Print version and toolchain info
 """
 }
@@ -199,7 +200,7 @@ priv fn run_egress_fence(args: [str]) -> u8
     fails { std.sys.IoError } {
     if has_flag(args, "--help") || has_flag(args, "-h") {
         std.sys.Stdio.write_out(
-            "USAGE:\n  acr egress-fence --bridge <iface> [--allow <ip_or_cidr>]\n",
+            "USAGE:\n  acr egress-fence --bridge <iface> [--allow <ip_or_cidr>] [--proxy-only --proxy-endpoint <ip:port>]\n",
         )?
         return 0
     }
@@ -212,6 +213,12 @@ priv fn run_egress_fence(args: [str]) -> u8
         std.sys.Stdio.eprintln("--bridge must not be empty")
         return 2
     }
+    let proxy_only = has_flag(args, "--proxy-only")
+    let proxy_endpoint = (find_flag_value(args, "--proxy-endpoint") ?? "").trim()
+    if proxy_only && proxy_endpoint.is_empty() {
+        std.sys.Stdio.eprintln("--proxy-only requires --proxy-endpoint <ip:port>")
+        return 2
+    }
     let allows = find_all_flag_values(args, "--allow")
     let fence = acr_sandbox.EgressFence {
         bridge_iface: bridge,
@@ -219,6 +226,8 @@ priv fn run_egress_fence(args: [str]) -> u8
         deny_tailscale_cgnat: true,
         deny_cloud_metadata: true,
         allow_endpoints: allows,
+        proxy_only: proxy_only,
+        proxy_endpoint: proxy_endpoint,
     }
     std.sys.Stdio.write_out(acr_sandbox.render_nftables_egress_fence(fence))?
     0
@@ -262,6 +271,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
             "spoke" => run_spoke(sub_args.view_of())?
             "ctl" => run_ctl(sub_args.view_of())?
             "pki" => run_pki(sub_args.view_of())?
+            "policy" => run_policy(sub_args.view_of())?
             "egress-fence" => run_egress_fence(sub_args.view_of())?
             other => {
                 std.sys.Stdio.eprintln("unknown command '$other'\n${usage_text()}")

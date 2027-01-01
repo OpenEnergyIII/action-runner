@@ -1,11 +1,68 @@
 namespace acr_sandbox
 
+priv fn render_proxy_endpoint_allow_rule(bridge_iface: str, raw_endpoint: str) -> str {
+    let ep = raw_endpoint.trim()
+    if ep.is_empty() || acr_policy.has_control_or_crlf(ep) || ep.contains(" ") {
+        return ""
+    }
+    if ep.starts_with("[") {
+        let close_pos = ep.find("]") catch { NotFound {} => return "" }
+        let ip6 = ep[1..close_pos].trim()
+        if ip6.is_empty() {
+            return ""
+        }
+        let after = ep[(close_pos + 1)..ep.len()].trim()
+        if after.is_empty() {
+            return "        iifname \"$bridge_iface\" ip6 daddr $ip6 accept\n"
+        }
+        if !after.starts_with(":") {
+            return ""
+        }
+        let p_val = std.num.parse_u64(after[1..after.len()]) catch {
+            std.Malformed { .. } => return ""
+            std.Overflow {} => return ""
+        }
+        if p_val == 0 || p_val > 65535 {
+            return ""
+        }
+        return "        iifname \"$bridge_iface\" ip6 daddr $ip6 tcp dport $p_val accept\n"
+    }
+    let first_colon = ep.find(":") catch { NotFound {} => ep.len() }
+    if first_colon == ep.len() {
+        return "        iifname \"$bridge_iface\" ip daddr $ep accept\n"
+    }
+    let rest = ep[(first_colon + 1)..ep.len()]
+    if rest.contains(":") {
+        return "        iifname \"$bridge_iface\" ip6 daddr $ep accept\n"
+    }
+    let ip = ep[0..first_colon].trim()
+    let port_str = rest.trim()
+    if ip.is_empty() || port_str.is_empty() {
+        return ""
+    }
+    let p_val = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } => return ""
+        std.Overflow {} => return ""
+    }
+    if p_val == 0 || p_val > 65535 {
+        return ""
+    }
+    "        iifname \"$bridge_iface\" ip daddr $ip tcp dport $p_val accept\n"
+}
+
 pub fn render_nftables_egress_fence(fence: EgressFence) -> str {
     let out = "# Managed by action-runner (acr) — Fail-Closed Ephemeral CI Egress Fence\n"
     out.push("table inet acr_egress {\n")
     out.push("    chain forward {\n")
     out.push("        type filter hook forward priority -10; policy accept;\n")
     out.push("        iifname \"${fence.bridge_iface}\" ct state established,related accept\n")
+    if fence.proxy_only && !fence.proxy_endpoint.trim().is_empty() {
+        let proxy_rule = render_proxy_endpoint_allow_rule(fence.bridge_iface, fence.proxy_endpoint)
+        if !proxy_rule.is_empty() {
+            out.push("        # Host policy mediation proxy endpoint: ${fence.proxy_endpoint.trim()}\n")
+            out.push(proxy_rule)
+        }
+    }
     for ep in fence.allow_endpoints {
         out.push("        # Explicit allowlisted endpoint: $ep\n")
         out.push("        iifname \"${fence.bridge_iface}\" ip daddr $ep accept\n")
@@ -22,6 +79,10 @@ pub fn render_nftables_egress_fence(fence: EgressFence) -> str {
     }
     out.push("        # Block lateral sandbox-to-sandbox traffic on same bridge\n")
     out.push("        iifname \"${fence.bridge_iface}\" oifname \"${fence.bridge_iface}\" drop\n")
+    if fence.proxy_only {
+        out.push("        # Fail-closed proxy_only egress: drop all direct public traffic\n")
+        out.push("        iifname \"${fence.bridge_iface}\" drop\n")
+    }
     out.push("    }\n")
     out.push("}\n")
     out

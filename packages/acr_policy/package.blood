@@ -1,0 +1,14 @@
+Package {
+    name: "acr_policy"
+    src: "."
+    // Compile-time purity gate: caps: [] forbids all I/O, network, clock, and RNG so policy evaluation stays deterministic and provable.
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "toml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
