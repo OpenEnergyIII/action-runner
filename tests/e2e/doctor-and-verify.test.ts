@@ -16,7 +16,7 @@ describe("Outside-In CLI: doctor, verify, up, pki, and egress-fence", () => {
   test("acr --version and --help print release metadata and usage", async () => {
     const ver = await runAcr(["--version"]);
     expect(ver.exitCode).toBe(0);
-    expect(ver.stdout).toContain("acr 0.1.0");
+    expect(ver.stdout).toContain("acr 0.2.0");
     expect(ver.stdout).toContain("Blood + AWS-LC");
 
     const help = await runAcr(["--help"]);
@@ -28,13 +28,14 @@ describe("Outside-In CLI: doctor, verify, up, pki, and egress-fence", () => {
     expect(help.stdout).toContain("acr spoke");
     expect(help.stdout).toContain("acr ctl");
     expect(help.stdout).toContain("acr pki");
+    expect(help.stdout).toContain("acr policy");
     expect(help.stdout).toContain("acr egress-fence");
   });
 
   test("acr doctor and acr doctor --json inspect the local host", async () => {
     const human = await runAcr(["doctor"]);
     expect(human.exitCode).toBe(0);
-    expect(human.stdout).toContain("acr doctor (0.1.0)");
+    expect(human.stdout).toContain("acr doctor (0.2.0)");
     expect(human.stdout).toContain("Host OS / Arch");
     expect(human.stdout).toContain("Recommended driver");
 

@@ -15,7 +15,7 @@ pub struct ForgejoRegisterRequest {
     pub name: str,
     pub labels: Vec<str>,
     pub ephemeral: bool = true,
-    pub version: str = "0.1.0",
+    pub version: str = "0.2.0",
 }
 
 @derive(Eq, Show, std.Json)
@@ -55,7 +55,7 @@ pub fn build_forgejo_register_payload(cfg: ForgejoConfig) -> ForgejoRegisterRequ
         name: cfg.runner_name.clone(),
         labels: move labels,
         ephemeral: true,
-        version: "0.1.0",
+        version: "0.2.0",
     }
 }
 

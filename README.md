@@ -5,7 +5,8 @@
 - **GitHub is your console:** Uses outbound-only GitHub Actions Runner Scale Sets—no custom web UI to secure, no inbound ports, no static public IP required.
 - **Any private network:** Outbound HTTP/2 + TLS 1.3 (`tls.awslc` + `crypto.awslc` statically linked audited AWS-LC) with `5s` heartbeats works seamlessly across **Solo, Local LAN, Tailscale/Headscale, and Cloudflare One (WARP / `cloudflared`)**.
 - **Unified `SandboxDriver` layer:** Picks the best native driver automatically for **Mac mini Apple Silicon (`darwin_vz` APFS `clonefile` `<=2` Darwin VMs + surplus Linux ARM64)** and **Linux home servers (`firecracker`/`bloodvm`, `incus`, `systemd_nspawn`, `oci`, `openshell`, `cloud_hypervisor`, `kube`, `plugin`, `exec_sandbox`)**—with fail-closed `nftables` LAN egress fencing.
-- **Compiler-enforced Sans-I/O & formal verification:** `packages/acr_core` enforces `caps: []` (zero I/O), verified by both Blood's built-in `pkg/verify` and the 4-module TLA+ suite in [tests/tla/](./tests/tla/) (including 6 planted-defect mutants).
+- **Compiler-enforced Sans-I/O & formal verification:** `packages/acr_core` and `packages/acr_policy` enforce `caps: []` (zero I/O), verified by both Blood's built-in `pkg/verify` and the 5-module TLA+ suite in [tests/tla/](./tests/tla/) (including 10 planted-defect mutants).
+- **Opt-in AI-agent L7 policy & secret mediation (`v0.2.0`):** Host-side Blood L7 proxy (`acr policy proxy`) + `nftables --proxy-only` egress fencing + `OpenShellDriver` policy compilation ensure autonomous AI agents never hold raw secrets or exfiltrate over public `:443`.
 - **Deploy however you manage infra:** Single binary (`install.sh`), OCI container (`docker compose`), **Ansible**, **OpenTofu / Terraform**, **Pulumi**, or **Kubernetes**—all rendering one canonical `acr.toml`.
 
 ---
@@ -44,15 +45,16 @@ bun test tests/e2e/
 | :--- | :--- |
 | [workspace.blood](./workspace.blood) | Blood `v0.0.30` workspace manifest & capability grants |
 | [packages/acr_core/](./packages/acr_core/) | Pure `caps: []` scheduler FSM, fencing state machine, cache policy & `pkg/verify` formal proofs |
+| [packages/acr_policy/](./packages/acr_policy/) | Pure `caps: []` AI-agent L7 egress evaluator, placeholder secret mediator, response redactor & OpenShell YAML compiler |
 | [packages/acr_crypto/](./packages/acr_crypto/) | Domain-separated Ed25519 PKI, join tokens, lease/cache tokens, key-rotation `KeyRing` & `pkg/verify` proofs |
 | [packages/acr_config/](./packages/acr_config/) | Canonical `acr.toml` parser, fencing inequality & network preset validator |
 | [packages/acr_forge/](./packages/acr_forge/) | Outbound GitHub Actions Runner Scale Sets client + JIT minter + Forgejo adapter |
 | [packages/acr_net/](./packages/acr_net/) | Hub HTTP control router, live `ConnHandler` reactor, Spoke/`ctl` `HubClient` |
 | [packages/acr_sandbox/](./packages/acr_sandbox/) | Unified 6-method `SandboxDriver`, 8 concrete drivers, Mac mini/Linux probe & `nftables` fence renderer |
 | [packages/acr_store/](./packages/acr_store/) | Event-sourced SQLite WAL persistence (`bsqlite`), zero-split-brain recovery & Spoke crash ledger |
-| [packages/acr_cli/](./packages/acr_cli/) | Root `acr` binary (`up`, `hub`, `spoke`, `ctl`, `pki`, `doctor`, `verify`, `egress-fence`) wired with AWS-LC |
-| [tests/](./tests/AGENTS.md) | Outside-in test suites: [tla/](./tests/tla/) (4 TLA+ specs + 6 mutants), [fuzz/](./tests/fuzz/), [sim/](./tests/sim/), [e2e/](./tests/e2e/), [fixtures/](./tests/fixtures/) |
-| [config/](./config/) | Canonical `acr-solo`, `acr-hub`, and `acr-spoke` TOML templates |
+| [packages/acr_cli/](./packages/acr_cli/) | Root `acr` binary (`up`, `hub`, `spoke`, `ctl`, `pki`, `policy`, `doctor`, `verify`, `egress-fence`) wired with AWS-LC |
+| [tests/](./tests/AGENTS.md) | Outside-in test suites: [tla/](./tests/tla/) (5 TLA+ specs + 10 mutants), [fuzz/](./tests/fuzz/), [sim/](./tests/sim/), [e2e/](./tests/e2e/), [fixtures/](./tests/fixtures/) |
+| [config/](./config/) | Canonical `acr-solo`, `acr-hub`, `acr-spoke`, and `acr-agent-policy` TOML templates |
 | [deploy/](./deploy/) | [docker/](./deploy/docker/), [ansible/](./deploy/ansible/), [opentofu/](./deploy/opentofu/), [pulumi/](./deploy/pulumi/), [kubernetes/](./deploy/kubernetes/) |
-| [docs/specs/README.md](./docs/specs/README.md) | Complete `v2.0` architecture, networking, security, formal verification & ADR suite |
-| [docs/plans/v0.1.0-master-plan.md](./docs/plans/v0.1.0-master-plan.md) | `v0.1.0` master & wave execution plans |
+| [docs/specs/README.md](./docs/specs/README.md) | Complete `v2.0` architecture, networking, security, AI-agent policy, formal verification & ADR suite |
+| [docs/plans/v0.2.0-agent-policy-plan.md](./docs/plans/v0.2.0-agent-policy-plan.md) | `v0.2.0` AI-agent policy & `OpenShellDriver` plan (and [v0.1.0-master-plan.md](./docs/plans/v0.1.0-master-plan.md)) |

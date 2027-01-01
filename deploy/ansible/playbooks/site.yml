@@ -4,7 +4,7 @@
   become: true
   vars:
     acr_mode: hub
-    acr_version: "0.1.0"
+    acr_version: "0.2.0"
   tasks:
     - name: Ensure /etc/acr and /var/lib/acr exist
       ansible.builtin.file:
