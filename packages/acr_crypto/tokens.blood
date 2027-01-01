@@ -1,0 +1,755 @@
+namespace acr_crypto
+
+/// Domain separation prefix for Spoke enrollment join tokens (v1).
+pub const DOMAIN_JOIN_V1: str = "ACR-JOIN-V1:"
+
+/// Domain separation prefix for Job lease capability tokens (v1).
+pub const DOMAIN_LEASE_V1: str = "ACR-LEASE-V1:"
+
+/// Domain separation prefix for Cache proxy signed access requests (v1).
+pub const DOMAIN_CACHE_V1: str = "ACR-CACHE-V1:"
+
+/// Domain separation prefix for Spoke dual-layer attestation proofs (v1).
+pub const DOMAIN_ATTEST_V1: str = "ACR-ATTEST-V1:"
+
+/// Crypto-agile algorithm identifier for RFC 8032 Ed25519 (ready for future `"ml-dsa-65"`).
+pub const ALG_ED25519: str = "ed25519"
+
+/// Wire schema version for v1 signed tokens.
+pub const TOKEN_VERSION_V1: u32 = 1
+
+/// Maximum tolerated clock skew (seconds) when checking `issued_at_s`.
+pub const CLOCK_SKEW_TOLERANCE_S: i64 = 30
+
+@derive(Eq, Hash, Copy, Show)
+pub enum CryptoError {
+    InvalidSignature,
+    Expired,
+    NotYetValid,
+    UnknownKeyId,
+    RevokedSpoke,
+    SpokeMismatch,
+    MalformedToken,
+    BackendError,
+}
+
+/// Computes the lowercase hex SHA-256 fingerprint of raw public key bytes.
+pub fn pubkey_fingerprint_hex(pubkey_bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(pubkey_bytes))
+}
+
+priv fn map_crypto_err(e: crypto.Error) -> CryptoError {
+    match e {
+        .AuthFailed => .InvalidSignature
+        .InvalidKey
+        | .InvalidKeyLength
+        | .InvalidSignatureLength
+        | .InvalidNonceLength
+        | .InvalidOutputLength
+        | .InvalidParams
+        | .InputTooLong => .MalformedToken
+        .Unsupported | .Backend => .BackendError
+    }
+}
+
+priv fn decode_hex_32(hex_s: str) -> [u8; 32] fails { CryptoError } {
+    if hex_s.len() != 64 {
+        fail .MalformedToken
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(hex_s, mut out) catch {
+        std.Malformed { .. } => fail .MalformedToken
+    }
+    if n != 32 {
+        fail .MalformedToken
+    }
+    out
+}
+
+priv fn decode_hex_64(hex_s: str) -> [u8; 64] fails { CryptoError } {
+    if hex_s.len() != 128 {
+        fail .MalformedToken
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let n = std.enc.hex_decode(hex_s, mut out) catch {
+        std.Malformed { .. } => fail .MalformedToken
+    }
+    if n != 64 {
+        fail .MalformedToken
+    }
+    out
+}
+
+priv fn build_domain_message(domain: str, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(domain.len() + payload.len())
+    b.push_str(domain)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    std.crypto.ct_eq(ab, bb)
+}
+
+priv fn check_time_window(issued_at_s: i64, expires_at_s: i64, now_s: i64) fails { CryptoError } {
+    if now_s >= expires_at_s {
+        fail .Expired
+    }
+    if expires_at_s <= issued_at_s {
+        fail .MalformedToken
+    }
+    if now_s < issued_at_s {
+        if now_s <= std.i64.MAX - CLOCK_SKEW_TOLERANCE_S
+            && now_s + CLOCK_SKEW_TOLERANCE_S < issued_at_s
+        {
+            fail .NotYetValid
+        }
+    }
+}
+
+/// Private signing key with redacted 32-byte seed and crypto-agile `alg_id`.
+@derive(Show)
+pub struct SigningKey {
+    pub key_id: u32,
+    pub alg_id: str,
+    pub seed: std.Redacted<Vec<u8>>,
+    pub pubkey_hex: str,
+    pub pubkey_fp_hex: str,
+}
+
+/// Public verifying key distributed to Spokes and stored in `KeyRing`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct VerifyingKey {
+    pub key_id: u32,
+    pub alg_id: str,
+    pub pubkey_hex: str,
+    pub pubkey_fp_hex: str,
+}
+
+/// Constructs an Ed25519 `SigningKey` from a 32-byte secret seed.
+pub fn SigningKey.from_seed(key_id: u32, seed: [u8; 32]) -> SigningKey
+    needs { crypto.Crypto } fails { CryptoError } {
+    let pubkey = crypto.Crypto.ed25519_public_key(seed) catch {
+        e => fail map_crypto_err(e)
+    }
+    let pubkey_hex = std.enc.hex_32(pubkey)
+    let pubkey_fp_hex = pubkey_fingerprint_hex(pubkey)
+    let seed_vec = std.slice.to_vec(seed)
+    SigningKey {
+        key_id,
+        alg_id: ALG_ED25519,
+        seed: std.Redacted.new(move seed_vec),
+        pubkey_hex,
+        pubkey_fp_hex,
+    }
+}
+
+/// Generates a fresh Ed25519 `SigningKey` using `std.sys.Random`.
+pub fn SigningKey.generate(key_id: u32) -> SigningKey
+    needs { crypto.Crypto, std.sys.Random } fails { CryptoError } {
+    let raw = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => fail .BackendError
+    }
+    if raw.len() != 32 {
+        fail .BackendError
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut seed, raw)
+    SigningKey.from_seed(key_id, seed)?
+}
+
+/// Derives the public `VerifyingKey` corresponding to `sk`.
+pub fn SigningKey.verifying_key(sk: SigningKey) -> VerifyingKey {
+    VerifyingKey {
+        key_id: sk.key_id,
+        alg_id: sk.alg_id.clone(),
+        pubkey_hex: sk.pubkey_hex.clone(),
+        pubkey_fp_hex: sk.pubkey_fp_hex.clone(),
+    }
+}
+
+/// Signs `domain || payload` with `sk`, returning a lowercase hex signature.
+pub fn SigningKey.sign_domain(sk: SigningKey, domain: str, payload: [u8]) -> str
+    needs { crypto.Crypto } fails { CryptoError } {
+    if sk.alg_id != ALG_ED25519 {
+        fail .MalformedToken
+    }
+    let seed_bytes = sk.seed.expose().view_of()
+    if seed_bytes.len() != 32 {
+        fail .MalformedToken
+    }
+    let msg = build_domain_message(domain, payload)
+    let sig = crypto.Crypto.ed25519_sign(seed_bytes, msg) catch {
+        e => fail map_crypto_err(e)
+    }
+    std.enc.hex_str(sig)
+}
+
+/// Constructs a `VerifyingKey` directly from raw 32-byte Ed25519 public key bytes.
+pub fn VerifyingKey.from_pubkey_bytes(key_id: u32, pubkey: [u8; 32]) -> VerifyingKey {
+    VerifyingKey {
+        key_id,
+        alg_id: ALG_ED25519,
+        pubkey_hex: std.enc.hex_32(pubkey),
+        pubkey_fp_hex: pubkey_fingerprint_hex(pubkey),
+    }
+}
+
+/// Verifies a hex signature over `domain || payload` under `vk`.
+pub fn VerifyingKey.verify_domain(
+    vk: VerifyingKey,
+    domain: str,
+    payload: [u8],
+    signature_hex: str,
+) needs { crypto.Crypto } fails { CryptoError } {
+    if vk.alg_id != ALG_ED25519 {
+        fail .MalformedToken
+    }
+    let pk = decode_hex_32(vk.pubkey_hex)?
+    let sig = decode_hex_64(signature_hex)?
+    let msg = build_domain_message(domain, payload)
+    if !crypto.Crypto.ed25519_verify(pk, msg, sig) {
+        fail .InvalidSignature
+    }
+}
+
+/// Trust store supporting zero-downtime overlapping key rotation and immediate Spoke revocation.
+@derive(Eq, Show, std.Json)
+pub struct KeyRing {
+    pub active_key_id: u32,
+    pub keys: Vec<VerifyingKey>,
+    pub revoked_spoke_fps: Vec<str>,
+}
+
+/// Creates a new `KeyRing` with `initial_key` as the active verifying key.
+pub fn KeyRing.new(move initial_key: VerifyingKey) -> KeyRing {
+    let active_id = initial_key.key_id
+    KeyRing {
+        active_key_id: active_id,
+        keys: [move initial_key],
+        revoked_spoke_fps: [],
+    }
+}
+
+/// Inserts or replaces a verifying key in the ring without changing `active_key_id`.
+pub fn KeyRing.add_key(mut ring: KeyRing, move key: VerifyingKey) {
+    for i in 0u64..ring.keys.len() {
+        if ring.keys[i].key_id == key.key_id {
+            ring.keys[i] = move key
+            return
+        }
+    }
+    ring.keys.push(move key)
+}
+
+/// Rotates `active_key_id` to `next_key` while keeping previously added keys valid for overlap.
+pub fn KeyRing.rotate_to(mut ring: KeyRing, move next_key: VerifyingKey) {
+    let next_id = next_key.key_id
+    ring.add_key(move next_key)
+    ring.active_key_id = next_id
+}
+
+/// Retires a non-active key from the ring. Refuses to retire `active_key_id` (returns `false`).
+pub fn KeyRing.retire_key(mut ring: KeyRing, key_id: u32) -> bool {
+    if key_id == ring.active_key_id {
+        return false
+    }
+    for i in 0u64..ring.keys.len() {
+        if ring.keys[i].key_id == key_id {
+            let _ = ring.keys.remove(i) catch {
+                std.NotFound {} => return false
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Immediately revokes a Spoke public key fingerprint (idempotent).
+pub fn KeyRing.revoke_spoke(mut ring: KeyRing, spoke_pubkey_fp: str) {
+    if spoke_pubkey_fp.is_empty() || ring.is_spoke_revoked(spoke_pubkey_fp) {
+        return
+    }
+    ring.revoked_spoke_fps.push(spoke_pubkey_fp.clone())
+}
+
+/// Returns `true` if `spoke_pubkey_fp` has been revoked.
+pub fn KeyRing.is_spoke_revoked(ring: KeyRing, spoke_pubkey_fp: str) -> bool {
+    for fp in ring.revoked_spoke_fps {
+        if ct_eq_str(fp, spoke_pubkey_fp) {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks up a verifying key by `key_id`.
+pub fn KeyRing.find_key(ring: KeyRing, key_id: u32) -> Option<VerifyingKey> {
+    for k in ring.keys {
+        if k.key_id == key_id {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// JOIN TOKENS (v1)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct JoinTokenClaimsV1 {
+    pub version: u32,
+    pub cluster_id: str,
+    pub spoke_id: str,
+    pub root_ca_fp: str,
+    pub nonce: str,
+    pub issued_at_s: i64,
+    pub expires_at_s: i64,
+    pub hub_key_id: u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignedJoinToken {
+    pub claims: JoinTokenClaimsV1,
+    pub alg_id: str,
+    pub signature_hex: str,
+}
+
+/// Signs `JoinTokenClaimsV1` under `DOMAIN_JOIN_V1` with the Hub's `SigningKey`.
+pub fn sign_join_token(key: SigningKey, claims: JoinTokenClaimsV1) -> SignedJoinToken
+    needs { crypto.Crypto } fails { CryptoError } {
+    if claims.version != TOKEN_VERSION_V1
+        || claims.hub_key_id != key.key_id
+        || claims.cluster_id.is_empty()
+        || claims.spoke_id.is_empty()
+        || claims.nonce.is_empty()
+        || claims.expires_at_s <= claims.issued_at_s
+    {
+        fail .MalformedToken
+    }
+    let canonical = std.json.encode(claims)
+    let payload = std.bytes.of_str(canonical)
+    let sig_hex = key.sign_domain(DOMAIN_JOIN_V1, payload)?
+    SignedJoinToken {
+        claims: claims.clone(),
+        alg_id: key.alg_id.clone(),
+        signature_hex: sig_hex,
+    }
+}
+
+/// Verifies a `SignedJoinToken` against `ring`, `expected_cluster_id`, and `now_s`.
+pub fn verify_join_token(
+    ring: KeyRing,
+    token: SignedJoinToken,
+    expected_cluster_id: str,
+    now_s: i64,
+) -> JoinTokenClaimsV1 needs { crypto.Crypto } fails { CryptoError } {
+    if token.claims.version != TOKEN_VERSION_V1
+        || token.alg_id != ALG_ED25519
+        || token.claims.cluster_id.is_empty()
+        || token.claims.spoke_id.is_empty()
+        || token.claims.nonce.is_empty()
+    {
+        fail .MalformedToken
+    }
+    let .Some(vk) = ring.find_key(token.claims.hub_key_id) else {
+        fail .UnknownKeyId
+    }
+    if vk.alg_id != token.alg_id {
+        fail .MalformedToken
+    }
+    let canonical = std.json.encode(token.claims)
+    let payload = std.bytes.of_str(canonical)
+    vk.verify_domain(DOMAIN_JOIN_V1, payload, token.signature_hex)?
+    if !expected_cluster_id.is_empty() && token.claims.cluster_id != expected_cluster_id {
+        fail .MalformedToken
+    }
+    check_time_window(token.claims.issued_at_s, token.claims.expires_at_s, now_s)?
+    token.claims.clone()
+}
+
+// ============================================================================
+// LEASE TOKENS (v1)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseTokenClaimsV1 {
+    pub version: u32,
+    pub jti: str,
+    pub hub_key_id: u32,
+    pub job_id: str,
+    pub spoke_id: str,
+    pub generation: u64,
+    pub bound_spoke_pubkey_fp: str,
+    pub repo_scope: str,
+    pub is_untrusted_fork: bool,
+    pub strict_vm_isolation: bool,
+    pub cache_read_namespaces: Vec<str>,
+    pub cache_write_namespace: str,
+    pub issued_at_s: i64,
+    pub expires_at_s: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignedLeaseToken {
+    pub claims: LeaseTokenClaimsV1,
+    pub alg_id: str,
+    pub signature_hex: str,
+}
+
+/// Builds `LeaseTokenClaimsV1` directly from an `acr_core.LeaseRecord` and `acr_core.JobRecord`.
+pub fn LeaseTokenClaimsV1.from_lease(
+    jti: str,
+    hub_key_id: u32,
+    lease: acr_core.LeaseRecord,
+    job: acr_core.JobRecord,
+    bound_spoke_pubkey_fp: str,
+    issued_at_s: i64,
+    expires_at_s: i64,
+) -> LeaseTokenClaimsV1 {
+    LeaseTokenClaimsV1 {
+        version: TOKEN_VERSION_V1,
+        jti: jti.clone(),
+        hub_key_id,
+        job_id: lease.job_id.clone(),
+        spoke_id: lease.spoke_id.clone(),
+        generation: lease.generation,
+        bound_spoke_pubkey_fp: bound_spoke_pubkey_fp.clone(),
+        repo_scope: job.repo_full_name.clone(),
+        is_untrusted_fork: job.is_untrusted_fork,
+        strict_vm_isolation: lease.strict_vm_isolation,
+        cache_read_namespaces: lease.cache_policy.read_namespaces.clone(),
+        cache_write_namespace: lease.cache_policy.write_namespace.clone(),
+        issued_at_s,
+        expires_at_s,
+    }
+}
+
+/// Signs `LeaseTokenClaimsV1` under `DOMAIN_LEASE_V1` with the Hub's `SigningKey`.
+pub fn sign_lease_token(key: SigningKey, claims: LeaseTokenClaimsV1) -> SignedLeaseToken
+    needs { crypto.Crypto } fails { CryptoError } {
+    if claims.version != TOKEN_VERSION_V1
+        || claims.hub_key_id != key.key_id
+        || claims.jti.is_empty()
+        || claims.job_id.is_empty()
+        || claims.spoke_id.is_empty()
+        || claims.bound_spoke_pubkey_fp.is_empty()
+        || claims.expires_at_s <= claims.issued_at_s
+    {
+        fail .MalformedToken
+    }
+    if claims.is_untrusted_fork && !claims.strict_vm_isolation {
+        fail .MalformedToken
+    }
+    let canonical = std.json.encode(claims)
+    let payload = std.bytes.of_str(canonical)
+    let sig_hex = key.sign_domain(DOMAIN_LEASE_V1, payload)?
+    SignedLeaseToken {
+        claims: claims.clone(),
+        alg_id: key.alg_id.clone(),
+        signature_hex: sig_hex,
+    }
+}
+
+/// Verifies a `SignedLeaseToken` against `ring`, `local_spoke_pubkey_fp`, and `now_s`.
+/// Checks key_id, Ed25519 signature over `DOMAIN_LEASE_V1 || canonical_json`, spoke revocation,
+/// spoke fingerprint binding, and time window (`now_s >= issued_at_s` within 30s skew, `now_s < expires_at_s`).
+pub fn verify_lease_token(
+    ring: KeyRing,
+    token: SignedLeaseToken,
+    local_spoke_pubkey_fp: str,
+    now_s: i64,
+) -> LeaseTokenClaimsV1 needs { crypto.Crypto } fails { CryptoError } {
+    if token.claims.version != TOKEN_VERSION_V1
+        || token.alg_id != ALG_ED25519
+        || token.claims.jti.is_empty()
+        || token.claims.job_id.is_empty()
+        || token.claims.spoke_id.is_empty()
+        || token.claims.bound_spoke_pubkey_fp.is_empty()
+    {
+        fail .MalformedToken
+    }
+    let .Some(vk) = ring.find_key(token.claims.hub_key_id) else {
+        fail .UnknownKeyId
+    }
+    if vk.alg_id != token.alg_id {
+        fail .MalformedToken
+    }
+    let canonical = std.json.encode(token.claims)
+    let payload = std.bytes.of_str(canonical)
+    vk.verify_domain(DOMAIN_LEASE_V1, payload, token.signature_hex)?
+    if ring.is_spoke_revoked(token.claims.bound_spoke_pubkey_fp)
+        || ring.is_spoke_revoked(local_spoke_pubkey_fp)
+    {
+        fail .RevokedSpoke
+    }
+    if !ct_eq_str(token.claims.bound_spoke_pubkey_fp, local_spoke_pubkey_fp) {
+        fail .SpokeMismatch
+    }
+    if token.claims.is_untrusted_fork && !token.claims.strict_vm_isolation {
+        fail .MalformedToken
+    }
+    check_time_window(token.claims.issued_at_s, token.claims.expires_at_s, now_s)?
+    token.claims.clone()
+}
+
+// ============================================================================
+// NODE ATTESTATION (DUAL-LAYER SPOKE AUTH)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct AttestationChallenge {
+    pub cluster_id: str,
+    pub spoke_id: str,
+    pub challenge_hex: str,
+    pub issued_at_s: i64,
+    pub expires_at_s: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AttestationProof {
+    pub cluster_id: str,
+    pub spoke_id: str,
+    pub spoke_key_id: u32,
+    pub spoke_pubkey_fp: str,
+    pub alg_id: str,
+    pub challenge_hex: str,
+    pub timestamp_s: i64,
+    pub signature_hex: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AttestationSigningPayload {
+    pub cluster_id: str,
+    pub spoke_id: str,
+    pub spoke_key_id: u32,
+    pub spoke_pubkey_fp: str,
+    pub challenge_hex: str,
+    pub timestamp_s: i64,
+}
+
+/// Generates a fresh 32-byte random attestation challenge for a Spoke.
+pub fn AttestationChallenge.generate(
+    cluster_id: str,
+    spoke_id: str,
+    now_s: i64,
+    ttl_s: i64,
+) -> AttestationChallenge needs { std.sys.Random } fails { CryptoError } {
+    if cluster_id.is_empty() || spoke_id.is_empty() || ttl_s <= 0 {
+        fail .MalformedToken
+    }
+    if now_s > std.i64.MAX - ttl_s {
+        fail .MalformedToken
+    }
+    let nonce = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => fail .BackendError
+    }
+    if nonce.len() != 32 {
+        fail .BackendError
+    }
+    AttestationChallenge {
+        cluster_id: cluster_id.clone(),
+        spoke_id: spoke_id.clone(),
+        challenge_hex: std.enc.hex_str(nonce),
+        issued_at_s: now_s,
+        expires_at_s: now_s + ttl_s,
+    }
+}
+
+/// Signs an `AttestationChallenge` using the Spoke's enrolled `SigningKey` under `DOMAIN_ATTEST_V1`.
+pub fn sign_attestation(
+    spoke_key: SigningKey,
+    challenge: AttestationChallenge,
+    timestamp_s: i64,
+) -> AttestationProof needs { crypto.Crypto } fails { CryptoError } {
+    if challenge.cluster_id.is_empty()
+        || challenge.spoke_id.is_empty()
+        || challenge.challenge_hex.is_empty()
+    {
+        fail .MalformedToken
+    }
+    let signing_payload = AttestationSigningPayload {
+        cluster_id: challenge.cluster_id.clone(),
+        spoke_id: challenge.spoke_id.clone(),
+        spoke_key_id: spoke_key.key_id,
+        spoke_pubkey_fp: spoke_key.pubkey_fp_hex.clone(),
+        challenge_hex: challenge.challenge_hex.clone(),
+        timestamp_s,
+    }
+    let canonical = std.json.encode(signing_payload)
+    let payload = std.bytes.of_str(canonical)
+    let sig_hex = spoke_key.sign_domain(DOMAIN_ATTEST_V1, payload)?
+    AttestationProof {
+        cluster_id: challenge.cluster_id.clone(),
+        spoke_id: challenge.spoke_id.clone(),
+        spoke_key_id: spoke_key.key_id,
+        spoke_pubkey_fp: spoke_key.pubkey_fp_hex.clone(),
+        alg_id: spoke_key.alg_id.clone(),
+        challenge_hex: challenge.challenge_hex.clone(),
+        timestamp_s,
+        signature_hex: sig_hex,
+    }
+}
+
+/// Verifies a Spoke's `AttestationProof` against its enrolled `VerifyingKey`, revocation list in
+/// `ring`, original `challenge`, and current wall-clock time `now_s`.
+pub fn verify_attestation(
+    spoke_vk: VerifyingKey,
+    ring: KeyRing,
+    challenge: AttestationChallenge,
+    proof: AttestationProof,
+    now_s: i64,
+) needs { crypto.Crypto } fails { CryptoError } {
+    if proof.alg_id != ALG_ED25519
+        || spoke_vk.alg_id != ALG_ED25519
+        || challenge.cluster_id.is_empty()
+        || challenge.spoke_id.is_empty()
+        || challenge.challenge_hex.is_empty()
+    {
+        fail .MalformedToken
+    }
+    if proof.cluster_id != challenge.cluster_id
+        || !ct_eq_str(proof.challenge_hex, challenge.challenge_hex)
+    {
+        fail .MalformedToken
+    }
+    if proof.spoke_id != challenge.spoke_id
+        || proof.spoke_key_id != spoke_vk.key_id
+        || !ct_eq_str(proof.spoke_pubkey_fp, spoke_vk.pubkey_fp_hex)
+    {
+        fail .SpokeMismatch
+    }
+    if ring.is_spoke_revoked(spoke_vk.pubkey_fp_hex) {
+        fail .RevokedSpoke
+    }
+    let signing_payload = AttestationSigningPayload {
+        cluster_id: proof.cluster_id.clone(),
+        spoke_id: proof.spoke_id.clone(),
+        spoke_key_id: proof.spoke_key_id,
+        spoke_pubkey_fp: proof.spoke_pubkey_fp.clone(),
+        challenge_hex: proof.challenge_hex.clone(),
+        timestamp_s: proof.timestamp_s,
+    }
+    let canonical = std.json.encode(signing_payload)
+    let payload = std.bytes.of_str(canonical)
+    spoke_vk.verify_domain(DOMAIN_ATTEST_V1, payload, proof.signature_hex)?
+    check_time_window(challenge.issued_at_s, challenge.expires_at_s, now_s)?
+    check_time_window(challenge.issued_at_s, challenge.expires_at_s, proof.timestamp_s)?
+    if now_s < proof.timestamp_s {
+        if now_s <= std.i64.MAX - CLOCK_SKEW_TOLERANCE_S
+            && now_s + CLOCK_SKEW_TOLERANCE_S < proof.timestamp_s
+        {
+            fail .NotYetValid
+        }
+    }
+}
+
+// ============================================================================
+// CACHE NAMESPACE AUTHORIZATION & DOMAIN-SEPARATED CACHE REQUESTS
+// ============================================================================
+
+/// Enforces exact cache namespace authorization against verified `LeaseTokenClaimsV1`.
+/// - Writes require exact match with `claims.cache_write_namespace` (and untrusted forks can never
+///   write any `protected/` namespace).
+/// - Reads require exact membership in `claims.cache_read_namespaces`.
+pub fn verify_cache_access(claims: LeaseTokenClaimsV1, target_ns: str, is_write: bool) -> bool {
+    if target_ns.is_empty() {
+        return false
+    }
+    if is_write {
+        if claims.cache_write_namespace.is_empty() {
+            return false
+        }
+        if claims.is_untrusted_fork && target_ns.starts_with("protected/") {
+            return false
+        }
+        return target_ns == claims.cache_write_namespace
+    }
+    for allowed in claims.cache_read_namespaces {
+        if allowed == target_ns {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CacheAccessRequestV1 {
+    pub version: u32,
+    pub lease_jti: str,
+    pub spoke_pubkey_fp: str,
+    pub target_ns: str,
+    pub is_write: bool,
+    pub object_key: str,
+    pub timestamp_s: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignedCacheAccessRequest {
+    pub request: CacheAccessRequestV1,
+    pub alg_id: str,
+    pub signature_hex: str,
+}
+
+/// Signs a `CacheAccessRequestV1` under `DOMAIN_CACHE_V1` with the Spoke's `SigningKey`.
+pub fn sign_cache_request(
+    spoke_key: SigningKey,
+    request: CacheAccessRequestV1,
+) -> SignedCacheAccessRequest needs { crypto.Crypto } fails { CryptoError } {
+    if request.version != TOKEN_VERSION_V1
+        || request.lease_jti.is_empty()
+        || request.target_ns.is_empty()
+        || request.object_key.is_empty()
+        || !ct_eq_str(request.spoke_pubkey_fp, spoke_key.pubkey_fp_hex)
+    {
+        fail .MalformedToken
+    }
+    let canonical = std.json.encode(request)
+    let payload = std.bytes.of_str(canonical)
+    let sig_hex = spoke_key.sign_domain(DOMAIN_CACHE_V1, payload)?
+    SignedCacheAccessRequest {
+        request: request.clone(),
+        alg_id: spoke_key.alg_id.clone(),
+        signature_hex: sig_hex,
+    }
+}
+
+/// Verifies a signed cache access request under `DOMAIN_CACHE_V1` against the enrolled Spoke key,
+/// `ring` revocation list, and verified `lease_claims`.
+pub fn verify_cache_request(
+    spoke_vk: VerifyingKey,
+    ring: KeyRing,
+    lease_claims: LeaseTokenClaimsV1,
+    signed_req: SignedCacheAccessRequest,
+    now_s: i64,
+) needs { crypto.Crypto } fails { CryptoError } {
+    if signed_req.request.version != TOKEN_VERSION_V1
+        || signed_req.alg_id != ALG_ED25519
+        || spoke_vk.alg_id != ALG_ED25519
+        || signed_req.request.lease_jti != lease_claims.jti
+        || signed_req.request.object_key.is_empty()
+    {
+        fail .MalformedToken
+    }
+    if ring.is_spoke_revoked(spoke_vk.pubkey_fp_hex)
+        || ring.is_spoke_revoked(lease_claims.bound_spoke_pubkey_fp)
+    {
+        fail .RevokedSpoke
+    }
+    if !ct_eq_str(spoke_vk.pubkey_fp_hex, lease_claims.bound_spoke_pubkey_fp)
+        || !ct_eq_str(signed_req.request.spoke_pubkey_fp, spoke_vk.pubkey_fp_hex)
+    {
+        fail .SpokeMismatch
+    }
+    let canonical = std.json.encode(signed_req.request)
+    let payload = std.bytes.of_str(canonical)
+    spoke_vk.verify_domain(DOMAIN_CACHE_V1, payload, signed_req.signature_hex)?
+    check_time_window(lease_claims.issued_at_s, lease_claims.expires_at_s, now_s)?
+    check_time_window(lease_claims.issued_at_s, lease_claims.expires_at_s, signed_req.request.timestamp_s)?
+    if !verify_cache_access(lease_claims, signed_req.request.target_ns, signed_req.request.is_write) {
+        fail .InvalidSignature
+    }
+}

@@ -1,0 +1,6 @@
+name: action-runner-home-cluster
+runtime:
+  name: nodejs
+  options:
+    packagemanager: pnpm
+description: Declarative Pulumi component generating canonical acr.toml configs for N home servers (LAN / Tailscale / Cloudflare One)

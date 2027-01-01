@@ -1,0 +1,219 @@
+namespace acr_net
+
+/// Wire request sent by an outbound Spoke daemon to `POST /v2/spoke/enroll`.
+@derive(Eq, Show, std.Json)
+pub struct EnrollRequest {
+    pub cluster_id: str,
+    pub spoke_id: str,
+    pub host_os: str,
+    pub arch: str,
+    pub driver_id: str,
+    pub supports_strict_vm: bool,
+    pub labels: Vec<str>,
+    pub total_cpu_milli: u64,
+    pub total_mem_mb: u64,
+    pub total_disk_mb: u64,
+    pub max_darwin_vms: u64,
+    pub pubkey_hex: str,
+    pub pubkey_fp_hex: str,
+    pub join_token_json: str,
+}
+
+/// Wire response returned by the Hub upon successful Spoke enrollment.
+@derive(Eq, Show, std.Json)
+pub struct EnrollResponse {
+    pub ok: bool,
+    pub cluster_id: str,
+    pub spoke_id: str,
+    pub hub_verifying_key: acr_crypto.VerifyingKey,
+    pub heartbeat_interval_secs: u64,
+    pub spoke_self_fence_timeout_secs: u64,
+}
+
+/// Control command variants Piggybacked onto `HeartbeatResponse.commands`.
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum HubCommandKind {
+    Noop,
+    LaunchLease,
+    FencedTeardown,
+    DrainNotice,
+}
+
+/// Command envelope delivered from Hub to Spoke in `HeartbeatResponse`.
+@derive(Eq, Show, std.Json)
+pub struct HubCommand {
+    pub kind: HubCommandKind,
+    pub job_id: str,
+    pub generation: u64,
+    pub strict_vm: bool,
+    pub image_ref: str,
+    pub jit_config: str,
+    pub signed_lease_json: str,
+    pub cache_url: str,
+}
+
+pub fn HubCommand.noop() -> HubCommand {
+    HubCommand {
+        kind: .Noop,
+        job_id: "",
+        generation: 0,
+        strict_vm: false,
+        image_ref: "",
+        jit_config: "",
+        signed_lease_json: "",
+        cache_url: "",
+    }
+}
+
+pub fn HubCommand.fenced_teardown(job_id: str, generation: u64) -> HubCommand {
+    HubCommand {
+        kind: .FencedTeardown,
+        job_id: job_id.clone(),
+        generation,
+        strict_vm: false,
+        image_ref: "",
+        jit_config: "",
+        signed_lease_json: "",
+        cache_url: "",
+    }
+}
+
+pub fn HubCommand.drain_notice() -> HubCommand {
+    HubCommand {
+        kind: .DrainNotice,
+        job_id: "",
+        generation: 0,
+        strict_vm: false,
+        image_ref: "",
+        jit_config: "",
+        signed_lease_json: "",
+        cache_url: "",
+    }
+}
+
+/// Periodic 5-second poll/command exchange request sent to `POST /v2/spoke/heartbeat`.
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatRequest {
+    pub spoke_id: str,
+    pub active_job_ids: Vec<str>,
+    pub now_s: u64,
+}
+
+/// Periodic heartbeat response carrying server timestamp and pending commands for the Spoke.
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatResponse {
+    pub ok: bool,
+    pub server_time_s: u64,
+    pub commands: Vec<HubCommand>,
+}
+
+/// Lifecycle transition report kinds sent by a Spoke to `POST /v2/spoke/report`.
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum LeaseReportKind {
+    AckStart,
+    BootFailed,
+    Completed,
+    Reclaimed,
+}
+
+/// Lease transition report sent by a Spoke to `POST /v2/spoke/report`.
+@derive(Eq, Show, std.Json)
+pub struct LeaseReportRequest {
+    pub spoke_id: str,
+    pub job_id: str,
+    pub generation: u64,
+    pub kind: LeaseReportKind,
+    pub detail: str = "",
+}
+
+/// Standard ok/message acknowledgement envelope for control and health endpoints.
+@derive(Eq, Show, std.Json)
+pub struct SimpleResponse {
+    pub ok: bool,
+    pub message: str,
+}
+
+/// Materialized cluster health & inventory snapshot returned by `GET /v2/ctl/status`.
+@derive(Eq, Show, std.Json)
+pub struct ClusterStatusResponse {
+    pub cluster_id: str,
+    pub spokes_total: u64,
+    pub spokes_online: u64,
+    pub jobs_queued: u64,
+    pub jobs_running: u64,
+    pub jobs_done: u64,
+    pub leases_active: u64,
+    pub leases_reclaiming: u64,
+    pub next_generation: u64,
+    pub spokes: Vec<acr_core.SpokeRecord>,
+    pub jobs: Vec<acr_core.JobRecord>,
+    pub leases: Vec<acr_core.LeaseRecord>,
+}
+
+/// Operator request payload for `POST /v2/ctl/spoke/{drain,undrain,evict}`.
+@derive(Eq, Show, std.Json)
+pub struct SpokeTargetRequest {
+    pub spoke_id: str,
+    pub force: bool = false,
+}
+
+/// Operator request payload for `POST /v2/ctl/job/cancel`.
+@derive(Eq, Show, std.Json)
+pub struct CancelJobRequest {
+    pub job_id: str,
+}
+
+/// Local dev / E2E job injection payload for `POST /v2/debug/enqueue`.
+@derive(Eq, Show, std.Json)
+pub struct DebugEnqueueRequest {
+    pub job_id: str,
+    pub repo_full_name: str,
+    pub required_os: str,
+    pub required_arch: str,
+    pub labels: Vec<str>,
+    pub cpu_milli: u64,
+    pub mem_mb: u64,
+    pub disk_mb: u64,
+    pub is_untrusted_fork: bool,
+    pub base_branch: str,
+    pub head_scope: str,
+    pub jit_config: str = "",
+}
+
+/// Parses wire OS family identifiers (`"linux"`, `"darwin"`, `"macos"`) case-insensitively.
+pub fn parse_os_family(raw: str) -> Option<acr_core.OsFamily> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "linux" => .Some(.Linux)
+        "darwin" | "macos" => .Some(.Darwin)
+        _ => .None
+    }
+}
+
+/// Formats an `acr_core.OsFamily` as its canonical lowercase wire string.
+pub fn format_os_family(os: acr_core.OsFamily) -> str {
+    match os {
+        .Linux => "linux"
+        .Darwin => "darwin"
+    }
+}
+
+/// Parses wire CPU architecture identifiers (`"x86_64"`, `"x64"`, `"aarch64"`, `"arm64"`, `"any"`).
+pub fn parse_cpu_arch(raw: str) -> Option<acr_core.CpuArch> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "x86_64" | "x64" | "amd64" => .Some(.X86_64)
+        "aarch64" | "arm64" => .Some(.Aarch64)
+        "any" | "*" | "" => .Some(.Any)
+        _ => .None
+    }
+}
+
+/// Formats an `acr_core.CpuArch` as its canonical lowercase wire string.
+pub fn format_cpu_arch(arch: acr_core.CpuArch) -> str {
+    match arch {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+        .Any => "any"
+    }
+}

@@ -1,0 +1,286 @@
+namespace acr_sandbox
+
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum IsolationTier {
+    Process,
+    Container,
+    PolicySandbox,
+    MicroVm,
+    FullVm,
+}
+
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum DriverKind {
+    Firecracker,
+    BloodVm,
+    DarwinVz,
+    Oci,
+    Incus,
+    SystemdNspawn,
+    OpenShell,
+    CloudHypervisor,
+    Kube,
+    Plugin,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DriverCapabilities {
+    pub kind: DriverKind,
+    pub id: str,
+    pub isolation_tier: IsolationTier,
+    pub untrusted_fork_safe: bool,
+    pub supports_dind: bool,
+    pub supports_snapshots: bool,
+    pub supports_vsock: bool,
+    pub max_darwin_vms: u64,
+    pub summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EgressFence {
+    pub bridge_iface: str,
+    pub deny_rfc1918: bool,
+    pub deny_tailscale_cgnat: bool,
+    pub deny_cloud_metadata: bool,
+    pub allow_endpoints: Vec<str>,
+}
+
+@derive(Show)
+pub struct SandboxSpec {
+    pub job_id: str,
+    pub generation: u64,
+    pub guest_os: acr_core.OsFamily,
+    pub resources: acr_core.Resources,
+    pub image_ref: str,
+    pub strict_vm_isolation: bool,
+    pub egress_fence: EgressFence,
+    pub jit_config_redacted: std.Redacted<str>,
+    pub cache_url: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SandboxHandle {
+    pub job_id: str,
+    pub generation: u64,
+    pub driver_id: str,
+    pub instance_id: str,
+    pub socket_path: str,
+    pub ephemeral_disk_path: str,
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum SandboxState {
+    Starting,
+    Running,
+    Exited { code: i32 },
+    Dead,
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub struct SweepReport {
+    pub checked: u64,
+    pub destroyed: u64,
+}
+
+@derive(Eq, Show)
+pub struct SandboxError {
+    pub driver: str,
+    pub message: str,
+}
+
+/// Unified 6-method contract implemented by every built-in and out-of-tree plugin driver.
+pub trait SandboxDriver {
+    fn capabilities(d: Self) -> DriverCapabilities;
+    fn prepare_image(d: Self, image_ref: str) -> str fails { SandboxError };
+    fn create_and_start(d: Self, spec: SandboxSpec) -> SandboxHandle fails { SandboxError };
+    fn status(d: Self, handle: SandboxHandle) -> SandboxState fails { SandboxError };
+    fn destroy_fenced(d: Self, handle: SandboxHandle) fails { SandboxError };
+    fn sweep_orphans(d: Self, known_active_ids: [str]) -> SweepReport fails { SandboxError };
+}
+
+/// Snapshot of host capabilities discovered by `acr doctor` / Spoke startup.
+@derive(Eq, Show, Copy, std.Json)
+pub struct HostProbe {
+    pub host_os: acr_core.OsFamily,
+    pub arch: acr_core.CpuArch,
+    pub has_kvm: bool,
+    pub has_apple_virtualization: bool,
+    pub has_firecracker: bool,
+    pub has_bloodvm: bool,
+    pub has_cloud_hypervisor: bool,
+    pub has_incus_socket: bool,
+    pub has_systemd_nspawn: bool,
+    pub has_docker: bool,
+    pub has_podman: bool,
+    pub has_openshell: bool,
+}
+
+/// Parses a driver ID string from `acr.toml` into `DriverKind`.
+pub fn parse_driver_kind(id: str) -> Option<DriverKind> {
+    match id {
+        "firecracker" => .Some(.Firecracker)
+        "bloodvm" => .Some(.BloodVm)
+        "darwin_vz" => .Some(.DarwinVz)
+        "oci" | "docker" | "podman" => .Some(.Oci)
+        "incus" => .Some(.Incus)
+        "systemd_nspawn" | "nspawn" => .Some(.SystemdNspawn)
+        "openshell" => .Some(.OpenShell)
+        "cloud_hypervisor" => .Some(.CloudHypervisor)
+        "kube" | "kubernetes" => .Some(.Kube)
+        "plugin" => .Some(.Plugin)
+        _ => .None
+    }
+}
+
+/// Returns authoritative capability metadata for any supported driver.
+pub fn capabilities_for(kind: DriverKind) -> DriverCapabilities {
+    match kind {
+        .Firecracker => DriverCapabilities {
+            kind: .Firecracker,
+            id: "firecracker",
+            isolation_tier: .MicroVm,
+            untrusted_fork_safe: true,
+            supports_dind: true,
+            supports_snapshots: true,
+            supports_vsock: true,
+            max_darwin_vms: 0,
+            summary: "Linux KVM microVM (battle-tested AWS Firecracker API; ~125ms boot, ~5MB overhead)",
+        }
+        .BloodVm => DriverCapabilities {
+            kind: .BloodVm,
+            id: "bloodvm",
+            isolation_tier: .MicroVm,
+            // Explicitly unaudited per Deepam02/bloodvm README: never schedule untrusted forks on it yet!
+            untrusted_fork_safe: false,
+            supports_dind: true,
+            supports_snapshots: true,
+            supports_vsock: true,
+            max_darwin_vms: 0,
+            summary: "Experimental Blood-native Firecracker-compatible microVM (Linux KVM & Apple Silicon; trusted jobs only until audited)",
+        }
+        .DarwinVz => DriverCapabilities {
+            kind: .DarwinVz,
+            id: "darwin_vz",
+            isolation_tier: .MicroVm,
+            untrusted_fork_safe: true,
+            supports_dind: true,
+            supports_snapshots: true,
+            supports_vsock: true,
+            max_darwin_vms: acr_core.APPLE_MAX_DARWIN_VMS,
+            summary: "Apple Silicon Virtualization.framework + APFS clonefile (<50ms clone, <=2 macOS VMs + surplus Linux ARM64)",
+        }
+        .Oci => DriverCapabilities {
+            kind: .Oci,
+            id: "oci",
+            isolation_tier: .Container,
+            untrusted_fork_safe: false,
+            supports_dind: false,
+            supports_snapshots: false,
+            supports_vsock: false,
+            max_darwin_vms: 0,
+            summary: "Universal Docker/Podman/Apple container quickstart (set oci_runtime=krun|kata|runsc for stronger isolation)",
+        }
+        .Incus => DriverCapabilities {
+            kind: .Incus,
+            id: "incus",
+            isolation_tier: .Container,
+            untrusted_fork_safe: false,
+            supports_dind: true,
+            supports_snapshots: true,
+            supports_vsock: false,
+            max_darwin_vms: 0,
+            summary: "Incus Unix-socket REST driver (LXC/ZFS CoW drop-in bridge for existing Incus home-lab fleets)",
+        }
+        .SystemdNspawn => DriverCapabilities {
+            kind: .SystemdNspawn,
+            id: "systemd_nspawn",
+            isolation_tier: .Container,
+            untrusted_fork_safe: false,
+            supports_dind: false,
+            supports_snapshots: false,
+            supports_vsock: false,
+            max_darwin_vms: 0,
+            summary: "Zero-daemon Linux ephemeral OS container via systemd-nspawn --ephemeral + nftables netns (trusted repos)",
+        }
+        .OpenShell => DriverCapabilities {
+            kind: .OpenShell,
+            id: "openshell",
+            isolation_tier: .PolicySandbox,
+            untrusted_fork_safe: true,
+            supports_dind: false,
+            supports_snapshots: false,
+            supports_vsock: true,
+            max_darwin_vms: 0,
+            summary: "CNCF OpenShell policy-mediated sandbox (zero direct NIC, Landlock/Cedar policy, secret-free AI agent CI)",
+        }
+        .CloudHypervisor => DriverCapabilities {
+            kind: .CloudHypervisor,
+            id: "cloud_hypervisor",
+            isolation_tier: .MicroVm,
+            untrusted_fork_safe: true,
+            supports_dind: true,
+            supports_snapshots: true,
+            supports_vsock: true,
+            max_darwin_vms: 0,
+            summary: "Linux KVM microVM with native virtiofs shared RO toolchains and GPU/PCI passthrough",
+        }
+        .Kube => DriverCapabilities {
+            kind: .Kube,
+            id: "kube",
+            isolation_tier: .MicroVm,
+            untrusted_fork_safe: true,
+            supports_dind: false,
+            supports_snapshots: false,
+            supports_vsock: false,
+            max_darwin_vms: 0,
+            summary: "Kubernetes ephemeral runner Pods with runtimeClassName (kata/gvisor) and strict NetworkPolicy",
+        }
+        .Plugin => DriverCapabilities {
+            kind: .Plugin,
+            id: "plugin",
+            isolation_tier: .MicroVm,
+            untrusted_fork_safe: false,
+            supports_dind: true,
+            supports_snapshots: true,
+            supports_vsock: false,
+            max_darwin_vms: 0,
+            summary: "Out-of-tree Unix-socket JSON-RPC compute driver (e.g. Virtax via its Apache-2.0 SDK)",
+        }
+    }
+}
+
+/// Automatically selects the best native driver for a Mac mini or Linux home server.
+pub fn select_driver_for_host(probe: HostProbe) -> DriverKind {
+    match probe.host_os {
+        .Darwin => {
+            if probe.has_apple_virtualization && probe.arch == .Aarch64 {
+                .DarwinVz
+            } else if probe.has_docker || probe.has_podman {
+                .Oci
+            } else if probe.has_openshell {
+                .OpenShell
+            } else {
+                .Oci
+            }
+        }
+        .Linux => {
+            if probe.has_kvm && probe.has_firecracker {
+                .Firecracker
+            } else if probe.has_kvm && probe.has_cloud_hypervisor {
+                .CloudHypervisor
+            } else if probe.has_incus_socket {
+                .Incus
+            } else if probe.has_systemd_nspawn {
+                .SystemdNspawn
+            } else if probe.has_openshell {
+                .OpenShell
+            } else if probe.has_podman || probe.has_docker {
+                .Oci
+            } else if probe.has_kvm && probe.has_bloodvm {
+                .BloodVm
+            } else {
+                .SystemdNspawn
+            }
+        }
+    }
+}

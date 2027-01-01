@@ -1,0 +1,16 @@
+/// Hub HTTP control router, Spoke HTTP client, and control-plane wire DTOs.
+Package {
+    name: "acr_net"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "acr_crypto", caps: [.Random] }
+        Dep { name: "acr_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

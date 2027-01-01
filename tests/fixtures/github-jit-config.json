@@ -1,0 +1,16 @@
+{
+  "runner": {
+    "id": 9001,
+    "name": "acr-ephemeral-linux-x64-9001",
+    "os": "linux",
+    "status": "offline",
+    "busy": false,
+    "ephemeral": true,
+    "labels": [
+      { "id": 1, "name": "self-hosted", "type": "read-only" },
+      { "id": 2, "name": "linux", "type": "read-only" },
+      { "id": 3, "name": "x64", "type": "read-only" }
+    ]
+  },
+  "encodedJITConfig": "c3ludGhldGljLWppdC1jb25maWctbm90LWEtcmVhbC1zZWNyZXQ="
+}

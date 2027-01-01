@@ -1,0 +1,12 @@
+/// Event-sourced embedded SQLite WAL state store (`bsqlite` + `sql.sqlite`).
+Package {
+    name: "acr_store"
+    src: "."
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

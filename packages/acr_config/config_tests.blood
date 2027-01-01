@@ -1,0 +1,62 @@
+namespace acr_config
+
+test "parses home cluster cloudflare_one config and validates fencing" {
+    let raw = """
+[node]
+mode = "hub"
+cluster_id = "homelab-ci"
+node_id = "hub-vm-01"
+
+[network]
+preset = "cloudflare_one"
+hub_listen = "0.0.0.0:8443"
+hub_url = "https://acr-hub.internal:8443"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 30
+hub_force_reclaim_timeout_secs = 45
+
+[sandbox]
+driver = "firecracker"
+deny_rfc1918_egress = true
+egress_allow_endpoints = ["169.254.1.1:9092"]
+
+[[forges]]
+id = "gh"
+type = "github_scale_set"
+url = "https://github.com/example-org"
+scale_set_name = "home-linux-x64"
+credentials_secret_ref = "env:ACR_GITHUB_TOKEN"
+"""
+    let cfg = parse_toml(raw) catch {
+        ConfigError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert cfg.mode == .Hub
+    assert cfg.network_preset == .CloudflareOne
+    assert cfg.sandbox.driver == "firecracker"
+    assert cfg.sandbox.egress_allow_endpoints.len() == 1
+    assert cfg.forges.len() == 1
+    assert cfg.forges[0].scale_set_name == "home-linux-x64"
+}
+
+test "rejects unsafe fencing timing that would allow split-brain" {
+    let bad = """
+[node]
+mode = "hub"
+cluster_id = "c1"
+node_id = "n1"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 45
+hub_force_reclaim_timeout_secs = 30
+"""
+    let ok = (try parse_toml(bad)).is_ok()
+    assert !ok
+}

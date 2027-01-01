@@ -1,0 +1,93 @@
+namespace acr_sandbox
+
+/// Renders a fail-closed Linux `nftables` egress isolation ruleset for a Spoke CI bridge/netns.
+/// Hard-drops home LAN (RFC1918), Tailscale/CGNAT (100.64.0.0/10), cloud metadata (169.254.169.254),
+/// and IPv6 ULA while explicitly allowing operator-approved cache/registry proxy endpoints first.
+pub fn render_nftables_egress_fence(fence: EgressFence) -> str {
+    let out = "# Managed by action-runner (acr) — Fail-Closed Ephemeral CI Egress Fence\n"
+    out.push("table inet acr_egress {\n")
+    out.push("    chain forward {\n")
+    out.push("        type filter hook forward priority -10; policy accept;\n")
+    out.push("        iifname \"${fence.bridge_iface}\" ct state established,related accept\n")
+    for ep in fence.allow_endpoints {
+        out.push("        # Explicit allowlisted endpoint: $ep\n")
+        out.push("        iifname \"${fence.bridge_iface}\" ip daddr $ep accept\n")
+    }
+    if fence.deny_cloud_metadata {
+        out.push("        iifname \"${fence.bridge_iface}\" ip daddr 169.254.0.0/16 drop\n")
+    }
+    if fence.deny_rfc1918 {
+        out.push("        iifname \"${fence.bridge_iface}\" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } drop\n")
+        out.push("        iifname \"${fence.bridge_iface}\" ip6 daddr fc00::/7 drop\n")
+    }
+    if fence.deny_tailscale_cgnat {
+        out.push("        iifname \"${fence.bridge_iface}\" ip daddr 100.64.0.0/10 drop\n")
+    }
+    out.push("        # Block lateral sandbox-to-sandbox traffic on same bridge\n")
+    out.push("        iifname \"${fence.bridge_iface}\" oifname \"${fence.bridge_iface}\" drop\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+/// Validates whether a configured driver is legally allowed to run a given `SandboxSpec`.
+pub fn validate_driver_for_spec(caps: DriverCapabilities, spec: SandboxSpec) fails { SandboxError } {
+    if spec.strict_vm_isolation && !caps.untrusted_fork_safe {
+        fail SandboxError {
+            driver: caps.id.clone(),
+            message: "refused untrusted/strict_vm_isolation job on non-hardware-isolated driver '${caps.id}'",
+        }
+    }
+    if spec.guest_os == .Darwin && caps.max_darwin_vms == 0 {
+        fail SandboxError {
+            driver: caps.id.clone(),
+            message: "driver '${caps.id}' cannot execute Darwin macOS guest workloads",
+        }
+    }
+}
+
+/// Probes the current local host to detect OS, CPU arch, and installed sandbox runtimes.
+priv fn check_bin_exists(cmd: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    c.args.push("-c")
+    c.args.push("command -v $cmd >/dev/null 2>&1")
+    let res: Option<std.sys.Output> = try std.sys.Process.run(c)
+    res.is_some()
+}
+
+priv fn uname_flag(flag: str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("uname")
+    c.args.push(flag.clone())
+    let out = std.sys.Process.run(c) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    out.stdout.trim().clone()
+}
+
+pub fn probe_local_host() -> HostProbe needs { std.sys.Fs, std.sys.Process } {
+    let os_str = uname_flag("-s")
+    let arch_str = uname_flag("-m")
+    let host_os: acr_core.OsFamily = if os_str == "Darwin" { .Darwin } else { .Linux }
+    let arch: acr_core.CpuArch = if arch_str == "arm64" || arch_str == "aarch64" {
+        .Aarch64
+    } else {
+        .X86_64
+    }
+    let has_kvm = host_os == .Linux && (std.sys.Fs.exists("/dev/kvm") catch { std.sys.IoError { .. } => false })
+    let has_incus_socket = host_os == .Linux && (std.sys.Fs.exists("/var/lib/incus/unix.socket") catch { std.sys.IoError { .. } => false })
+    HostProbe {
+        host_os: host_os,
+        arch: arch,
+        has_kvm: has_kvm,
+        has_apple_virtualization: host_os == .Darwin && arch == .Aarch64,
+        has_firecracker: check_bin_exists("firecracker"),
+        has_bloodvm: check_bin_exists("bloodvm"),
+        has_cloud_hypervisor: check_bin_exists("cloud-hypervisor"),
+        has_incus_socket: has_incus_socket,
+        has_systemd_nspawn: check_bin_exists("systemd-nspawn"),
+        has_docker: check_bin_exists("docker"),
+        has_podman: check_bin_exists("podman"),
+        has_openshell: check_bin_exists("openshell"),
+    }
+}

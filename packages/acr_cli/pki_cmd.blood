@@ -1,0 +1,293 @@
+namespace acr_cli
+
+priv fn pki_usage_text() -> str {
+    """
+USAGE:
+  acr pki init --out-dir <dir>
+  acr pki issue-join-token --key <hub.key> --cluster <id> --spoke <id> [--ttl 900]
+  acr pki verify-token --pub <hub.pub.json> --token <json_or_file>
+"""
+}
+
+/// Decodes a 64-character hex string into a 32-byte Ed25519 seed.
+pub fn decode_seed_hex_32(hex_s: str) -> Option<[u8; 32]> {
+    let trimmed = hex_s.trim()
+    if trimmed.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(trimmed, mut out) catch {
+        std.Malformed { .. } => return .None
+    }
+    if n != 32 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Loads a persisted 64-hex Ed25519 seed file into an `acr_crypto.SigningKey`.
+pub fn load_signing_key_file(
+    path: str,
+    key_id: u32 = 1u32,
+) -> Result<acr_crypto.SigningKey, str> needs { std.sys.Fs, crypto.Crypto } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read key file '$path'")
+        std.Malformed { .. } => return .Err("key file '$path' is not valid UTF-8")
+    }
+    let .Some(seed) = decode_seed_hex_32(raw) else {
+        return .Err("key file '$path' must contain a 64-character hex Ed25519 seed")
+    }
+    let sk = acr_crypto.SigningKey.from_seed(key_id, seed) catch {
+        e => return .Err("failed to initialize Ed25519 key from '$path': ${std.text.show(e)}")
+    }
+    .Ok(move sk)
+}
+
+/// Persists an `acr_crypto.SigningKey`'s 32-byte seed as a `0600` 64-hex file.
+pub fn save_signing_key_file(
+    path: str,
+    sk: acr_crypto.SigningKey,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let seed_bytes = sk.seed.expose().view_of()
+    if seed_bytes.len() != 32 {
+        return .Err("invalid signing key seed length")
+    }
+    let seed_hex = std.enc.hex_str(seed_bytes)
+    write_file_0600(path, "$seed_hex\n") catch {
+        std.sys.IoError { .. } => return .Err("failed to write 0600 key file '$path'")
+    }
+    .Ok(())
+}
+
+/// Loads an existing 64-hex Ed25519 key file, or generates and persists a new key if missing.
+pub fn load_or_create_signing_key(
+    path: str,
+    key_id: u32 = 1u32,
+) -> Result<acr_crypto.SigningKey, str> needs { std.sys.Fs, std.sys.Random, crypto.Crypto } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if exists {
+        return load_signing_key_file(path, key_id)
+    }
+    let sk = acr_crypto.SigningKey.generate(key_id) catch {
+        e => return .Err("failed to generate Ed25519 key: ${std.text.show(e)}")
+    }
+    if save_signing_key_file(path, sk) is .Err(msg) {
+        return .Err(msg)
+    }
+    .Ok(move sk)
+}
+
+/// Issues a signed `SignedJoinToken` using CSPRNG nonce generation.
+pub fn issue_signed_join_token(
+    hub_key: acr_crypto.SigningKey,
+    cluster_id: str,
+    spoke_id: str,
+    now_s: i64,
+    ttl_s: u64,
+) -> Result<acr_crypto.SignedJoinToken, str> needs { std.sys.Random, crypto.Crypto } {
+    if cluster_id.trim().is_empty() {
+        return .Err("--cluster must not be empty")
+    }
+    if spoke_id.trim().is_empty() {
+        return .Err("--spoke must not be empty")
+    }
+    if ttl_s == 0 {
+        return .Err("--ttl must be > 0")
+    }
+    let nonce_bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => return .Err("CSPRNG failure generating join token nonce")
+    }
+    let nonce_hex = std.enc.hex_str(nonce_bytes)
+    let claims = acr_crypto.JoinTokenClaimsV1 {
+        version: acr_crypto.TOKEN_VERSION_V1,
+        cluster_id: cluster_id.trim(),
+        spoke_id: spoke_id.trim(),
+        root_ca_fp: hub_key.pubkey_fp_hex.clone(),
+        nonce: nonce_hex,
+        issued_at_s: now_s,
+        expires_at_s: now_s + ttl_s.to_i64(),
+        hub_key_id: hub_key.key_id,
+    }
+    let signed = acr_crypto.sign_join_token(hub_key, claims) catch {
+        e => return .Err("failed to sign join token: ${std.text.show(e)}")
+    }
+    .Ok(move signed)
+}
+
+/// Verifies a JSON-encoded `SignedJoinToken` (or `SignedLeaseToken`) against `vk` at `now_s`.
+pub fn verify_any_signed_token(
+    vk: acr_crypto.VerifyingKey,
+    token_json: str,
+    now_s: i64,
+) -> bool needs { crypto.Crypto } {
+    let ring = acr_crypto.KeyRing.new(vk.clone())
+    let jt_decode = try std.json.decode<acr_crypto.SignedJoinToken>(token_json)
+    if jt_decode is .Ok(signed_jt) {
+        if !signed_jt.claims.nonce.is_empty() {
+            let res = try acr_crypto.verify_join_token(ring, signed_jt, "", now_s)
+            if res.is_ok() {
+                return true
+            }
+        }
+    }
+    let lt_decode = try std.json.decode<acr_crypto.SignedLeaseToken>(token_json)
+    if lt_decode is .Ok(signed_lt) {
+        if !signed_lt.claims.jti.is_empty() {
+            let bound_fp = signed_lt.claims.bound_spoke_pubkey_fp.clone()
+            let res = try acr_crypto.verify_lease_token(ring, signed_lt, bound_fp, now_s)
+            if res.is_ok() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn run_pki_init(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, crypto.Crypto }
+    fails { std.sys.IoError } {
+    let .Some(out_dir_raw) = find_flag_value(args, "--out-dir") else {
+        std.sys.Stdio.eprintln("acr pki init requires --out-dir <dir>\n${pki_usage_text()}")
+        return 2
+    }
+    let out_dir = out_dir_raw.trim()
+    if out_dir.is_empty() {
+        std.sys.Stdio.eprintln("--out-dir must not be empty")
+        return 2
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to create directory '$out_dir'")
+            return 1
+        }
+    }
+    let sk = acr_crypto.SigningKey.generate(1u32) catch {
+        e => {
+            std.sys.Stdio.eprintln("failed to generate Hub Ed25519 key: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    let key_path = std.path.join(out_dir, "hub.key")
+    let pub_path = std.path.join(out_dir, "hub.pub.json")
+    if save_signing_key_file(key_path, sk) is .Err(msg) {
+        std.sys.Stdio.eprintln(msg)
+        return 1
+    }
+    let vk = sk.verifying_key()
+    let pub_json = std.json.encode(vk)
+    std.sys.write_text(pub_path, "$pub_json\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to write public key file '$pub_path'")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(
+        "acr pki initialized (key=$key_path, pub=$pub_path, pubkey_fp=${vk.pubkey_fp_hex})\n",
+    )?
+    0
+}
+
+priv fn run_pki_issue_join_token(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto }
+    fails { std.sys.IoError } {
+    let .Some(key_path) = find_flag_value(args, "--key") else {
+        std.sys.Stdio.eprintln("acr pki issue-join-token requires --key <hub.key>")
+        return 2
+    }
+    let .Some(cluster_id) = find_flag_value(args, "--cluster") else {
+        std.sys.Stdio.eprintln("acr pki issue-join-token requires --cluster <id>")
+        return 2
+    }
+    let .Some(spoke_id) = find_flag_value(args, "--spoke") else {
+        std.sys.Stdio.eprintln("acr pki issue-join-token requires --spoke <id>")
+        return 2
+    }
+    let ttl_s = match parse_u64_flag(args, "--ttl", 900u64) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let hub_key = match load_signing_key_file(key_path, 1u32) {
+        .Ok(k) => move k
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let now_s = wall_clock_secs().to_i64()
+    let signed = match issue_signed_join_token(hub_key, cluster_id, spoke_id, now_s, ttl_s) {
+        .Ok(tok) => move tok
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(signed)}\n")?
+    0
+}
+
+priv fn run_pki_verify_token(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, crypto.Crypto }
+    fails { std.sys.IoError } {
+    let .Some(pub_arg) = find_flag_value(args, "--pub") else {
+        std.sys.Stdio.eprintln("acr pki verify-token requires --pub <hub.pub.json>")
+        return 2
+    }
+    let .Some(tok_arg) = find_flag_value(args, "--token") else {
+        std.sys.Stdio.eprintln("acr pki verify-token requires --token <json_or_file>")
+        return 2
+    }
+
+    let .Ok(pub_json) = read_json_or_file(pub_arg) else {
+        std.sys.Stdio.write_out("INVALID\n")?
+        return 1
+    }
+    let vk_res = try std.json.decode<acr_crypto.VerifyingKey>(pub_json)
+    let .Ok(vk) = move vk_res else {
+        std.sys.Stdio.write_out("INVALID\n")?
+        return 1
+    }
+
+    let .Ok(tok_json) = read_json_or_file(tok_arg) else {
+        std.sys.Stdio.write_out("INVALID\n")?
+        return 1
+    }
+
+    let now_s = wall_clock_secs().to_i64()
+    if verify_any_signed_token(vk, tok_json, now_s) {
+        std.sys.Stdio.write_out("OK\n")?
+        0
+    } else {
+        std.sys.Stdio.write_out("INVALID\n")?
+        1
+    }
+}
+
+/// Entry point for `acr pki <subcommand> ...` (`args` excludes the leading `"pki"` token).
+pub fn run_pki(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto }
+    fails { std.sys.IoError } {
+    if args.is_empty() || has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out(pki_usage_text())?
+        return 0
+    }
+    let value_flags: Vec<str> = ["--out-dir", "--key", "--cluster", "--spoke", "--ttl", "--pub", "--token"]
+    let pos = positional_args(args, value_flags.view_of())
+    if pos.is_empty() {
+        std.sys.Stdio.eprintln(pki_usage_text())
+        return 2
+    }
+    match pos[0] {
+        "init" => run_pki_init(args)?
+        "issue-join-token" => run_pki_issue_join_token(args)?
+        "verify-token" => run_pki_verify_token(args)?
+        other => {
+            std.sys.Stdio.eprintln("unknown pki subcommand '$other'\n${pki_usage_text()}")
+            2
+        }
+    }
+}

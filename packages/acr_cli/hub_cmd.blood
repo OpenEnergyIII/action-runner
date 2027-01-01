@@ -1,0 +1,624 @@
+namespace acr_cli
+
+priv fn hub_usage_text() -> str {
+    """
+USAGE:
+  acr hub [--config <hub.toml>] [--listen <host:port>] [--db <path>] [--hub-key <path>] [--cluster <id>] [--allow-local-enqueue] [--poll-ms <ms>] [--dry-run]
+"""
+}
+
+priv fn find_last_colon(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 58u8 {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+/// Parses a `host:port` or `[ipv6]:port` listen specification (supporting port `0`),
+/// returning `(bind_host_text, resolved_socket_addr)`.
+pub fn parse_hub_listen_addr(raw: str) -> Result<(str, std.sys.SocketAddr), str>
+    needs { std.sys.Dns } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("listen address must not be empty")
+    }
+
+    let bind_host = ""
+    let port_str = ""
+    if trimmed.starts_with("[") {
+        let bracket_res = try trimmed.find("]:")
+        let .Ok(idx) = bracket_res else {
+            return .Err("invalid IPv6 listen address '$trimmed' (expected '[host]:port')")
+        }
+        bind_host = trimmed[0..(idx + 1)].clone()
+        port_str = trimmed[(idx + 2)..trimmed.len()].clone()
+    } else {
+        let .Some(colon_idx) = find_last_colon(trimmed) else {
+            return .Err("invalid listen address '$trimmed' (expected 'host:port')")
+        }
+        bind_host = trimmed[0..colon_idx].trim()
+        port_str = trimmed[(colon_idx + 1)..trimmed.len()].trim()
+    }
+
+    if bind_host.is_empty() || port_str.is_empty() {
+        return .Err("invalid listen address '$trimmed' (expected 'host:port')")
+    }
+
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } => return .Err("invalid port '$port_str' in listen address '$trimmed'")
+        std.Overflow {} => return .Err("port overflow '$port_str' in listen address '$trimmed'")
+    }
+    if port_u64 > 65535u64 {
+        return .Err("port '$port_str' out of u16 range in listen address '$trimmed'")
+    }
+    let port = port_u64.to_u16()
+
+    let direct_res = try std.sys.SocketAddr.parse("$bind_host:$port")
+    if direct_res is .Ok(addr) {
+        return .Ok((bind_host, addr))
+    }
+
+    if std.text.eq_ignore_ascii_case(bind_host, "localhost") {
+        return .Ok((bind_host, std.sys.SocketAddr.localhost(port)))
+    }
+
+    let dns_res = try std.sys.Dns.resolve(bind_host)
+    let .Ok(hosts) = move dns_res else {
+        return .Err("failed to resolve listen host '$bind_host'")
+    }
+    let addrs_res = try std.sys.SocketAddr.from_dns(hosts, port)
+    let .Ok(addrs) = move addrs_res else {
+        return .Err("resolved invalid IP literal for listen host '$bind_host'")
+    }
+    if addrs.is_empty() {
+        return .Err("no socket addresses resolved for listen host '$bind_host'")
+    }
+    .Ok((bind_host, addrs[0]))
+}
+
+// ============================================================================
+// GitHub Actions Runner Scale Set Poller State & URL / Secret Resolution
+// ============================================================================
+
+pub struct ForgePollerEntry {
+    pub cfg: acr_forge.ScaleSetConfig,
+    pub has_session: bool,
+    pub session_id: str,
+    pub message_queue_url: str,
+    pub message_queue_token: std.Redacted<str>,
+    pub last_message_id: u64,
+}
+
+priv struct ForgePollerHub {
+    entries: Vec<ForgePollerEntry>,
+    ticks: u64,
+}
+
+priv fn resolve_forge_token(secret_ref: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = secret_ref.trim()
+    if trimmed.is_empty() {
+        if std.sys.Env.var("ACR_GITHUB_TOKEN") is .Some(v) {
+            let clean = v.trim()
+            if !clean.is_empty() {
+                return .Some(clean)
+            }
+        }
+        return .None
+    }
+    if trimmed.starts_with("env:") {
+        let var_name = trimmed[4..trimmed.len()].trim()
+        if var_name.is_empty() {
+            return .None
+        }
+        if std.sys.Env.var(var_name) is .Some(v) {
+            let clean = v.trim()
+            if !clean.is_empty() {
+                return .Some(clean)
+            }
+        }
+        return .None
+    }
+    if trimmed.starts_with("file:") {
+        let file_path = trimmed[5..trimmed.len()].trim()
+        if file_path.is_empty() {
+            return .None
+        }
+        let text_opt: Option<str> = try std.sys.Fs.read_text(file_path)
+        if text_opt is .Some(raw) {
+            let clean = raw.trim()
+            if !clean.is_empty() {
+                return .Some(clean)
+            }
+        }
+        return .None
+    }
+    if std.sys.Env.var(trimmed) is .Some(v) {
+        let clean = v.trim()
+        if !clean.is_empty() {
+            return .Some(clean)
+        }
+    }
+    .None
+}
+
+/// Parses `ForgeConfig.url` + `scale_set_name` into `(api_base_url, owner, scale_set_id, clean_scale_set_name)`.
+pub fn parse_scaleset_endpoint(
+    raw_url: str,
+    raw_scale_set_name: str,
+) -> (str, str, u64, str) needs { std.sys.Env } {
+    let trimmed_url = raw_url.trim()
+    let scale_set_id: u64 = 1u64
+    let clean_name = if raw_scale_set_name.trim().is_empty() {
+        "acr-runners"
+    } else {
+        raw_scale_set_name.trim()
+    }
+
+    if std.sys.Env.var("ACR_SCALE_SET_ID") is .Some(env_id) {
+        let parsed_opt: Option<u64> = try std.num.parse_u64(env_id.trim())
+        if parsed_opt is .Some(n) && n > 0 {
+            scale_set_id = n
+        }
+    }
+
+    // Support `scale_set_name = "my-set:42"` or numeric `"42"`
+    if find_last_colon(clean_name) is .Some(cidx) {
+        let tail = clean_name[(cidx + 1)..clean_name.len()].trim()
+        let parsed_opt: Option<u64> = try std.num.parse_u64(tail)
+        if parsed_opt is .Some(n) && n > 0 {
+            scale_set_id = n
+            let head = clean_name[0..cidx].trim()
+            if !head.is_empty() {
+                clean_name = head
+            }
+        }
+    } else {
+        let direct_num: Option<u64> = try std.num.parse_u64(clean_name)
+        if direct_num is .Some(n) && n > 0 {
+            scale_set_id = n
+        }
+    }
+
+    if trimmed_url.is_empty() {
+        return ("https://api.github.com", "default-org", scale_set_id, clean_name)
+    }
+
+    let scheme_res = try trimmed_url.find("://")
+    let .Ok(scheme_idx) = scheme_res else {
+        return ("https://api.github.com", trimmed_url, scale_set_id, clean_name)
+    }
+    let scheme = trimmed_url[0..scheme_idx].clone()
+    let after_scheme = trimmed_url[(scheme_idx + 3)..trimmed_url.len()].clone()
+    let slash_res = try after_scheme.find("/")
+    let authority = if slash_res is .Ok(sidx) {
+        after_scheme[0..sidx].clone()
+    } else {
+        after_scheme.clone()
+    }
+    let path_part = if slash_res is .Ok(sidx) {
+        after_scheme[(sidx + 1)..after_scheme.len()].clone()
+    } else {
+        ""
+    }
+
+    let segments: Vec<str> = []
+    for seg in path_part.split("/") {
+        let clean_seg = seg.trim()
+        if !clean_seg.is_empty() {
+            segments.push(clean_seg)
+        }
+    }
+
+    // Extract optional `/orgs/<owner>` and `/runner-scalesets/<id>` from path segments
+    let owner = "default-org"
+    let prefix_segments: Vec<str> = []
+    let found_orgs = false
+    let i: u64 = 0
+    while i < segments.len() {
+        if segments[i] == "orgs" && i + 1 < segments.len() {
+            owner = segments[i + 1].clone()
+            found_orgs = true
+            i += 2
+            continue
+        }
+        if segments[i] == "runner-scalesets" && i + 1 < segments.len() {
+            let parsed_id: Option<u64> = try std.num.parse_u64(segments[i + 1])
+            if parsed_id is .Some(n) && n > 0 {
+                scale_set_id = n
+            }
+            i += 2
+            continue
+        }
+        if !found_orgs {
+            prefix_segments.push(segments[i].clone())
+        }
+        i += 1
+    }
+
+    if !found_orgs && !segments.is_empty() {
+        owner = segments[0].clone()
+        prefix_segments.clear()
+    }
+
+    let api_base = if std.text.eq_ignore_ascii_case(authority, "github.com") {
+        "https://api.github.com"
+    } else if prefix_segments.is_empty() {
+        "$scheme://$authority"
+    } else {
+        "$scheme://$authority/${std.text.join(prefix_segments, "/")}"
+    }
+
+    (api_base, owner, scale_set_id, clean_name)
+}
+
+priv fn build_forge_pollers(
+    forges: [acr_config.ForgeConfig],
+) -> Vec<ForgePollerEntry> needs { std.sys.Env, std.sys.Fs } {
+    let entries: Vec<ForgePollerEntry> = []
+    for f in forges {
+        if f.forge_type != "github_scale_set" {
+            continue
+        }
+        let .Some(token) = resolve_forge_token(f.credentials_secret_ref) else {
+            continue
+        }
+        let (api_base, owner, scale_set_id, scale_set_name) = parse_scaleset_endpoint(
+            f.url,
+            f.scale_set_name,
+        )
+        let ss_cfg = acr_forge.ScaleSetConfig {
+            forge_id: if f.id.trim().is_empty() { "github" } else { f.id.trim() },
+            api_base_url: api_base,
+            owner,
+            scale_set_id,
+            scale_set_name,
+            token: std.Redacted.new(move token),
+            timeout_ms: 5_000,
+        }
+        entries.push(ForgePollerEntry {
+            cfg: move ss_cfg,
+            has_session: false,
+            session_id: "",
+            message_queue_url: "",
+            message_queue_token: std.Redacted.new(""),
+            last_message_id: 0,
+        })
+    }
+    entries
+}
+
+priv fn is_session_expired_status(status: u16) -> bool {
+    status == 401u16 || status == 403u16 || status == 404u16 || status == 410u16
+}
+
+priv fn poll_single_forge_entry(
+    mut entry: ForgePollerEntry,
+    shared: view std.sync.Shared<std.sync.Mutex<acr_net.HubHttpHandler>>,
+    now_s: u64,
+) needs { http.Client, crypto.Crypto, sql.Db, std.sys.Stdio } {
+    if !entry.has_session {
+        let sess_res = try acr_forge.acquire_session(entry.cfg)
+        match move sess_res {
+            .Ok(s) => {
+                entry.has_session = true
+                entry.session_id = s.session_id.clone()
+                entry.message_queue_url = s.message_queue_url.clone()
+                entry.message_queue_token = std.Redacted.new(
+                    s.message_queue_token.expose().to_owned(),
+                )
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(
+                    "acr hub forge '${entry.cfg.forge_id}' session acquire failed (HTTP ${err.status}): ${err.message}",
+                )
+                return
+            }
+        }
+    }
+
+    let sess = acr_forge.ScaleSetSession {
+        session_id: entry.session_id.clone(),
+        message_queue_url: entry.message_queue_url.clone(),
+        message_queue_token: std.Redacted.new(entry.message_queue_token.expose().to_owned()),
+    }
+
+    let events_res = try acr_forge.poll_messages(sess, entry.last_message_id, 2_000)
+    let events = match move events_res {
+        .Ok(evs) => move evs
+        .Err(err) => {
+            if is_session_expired_status(err.status) {
+                entry.has_session = false
+            }
+            std.sys.Stdio.eprintln(
+                "acr hub forge '${entry.cfg.forge_id}' poll failed (HTTP ${err.status}): ${err.message}",
+            )
+            return
+        }
+    }
+
+    for ev in events {
+        if ev.message_id > entry.last_message_id {
+            entry.last_message_id = ev.message_id
+        }
+        match ev.kind {
+            .JobQueued => {
+                let job = acr_forge.map_event_to_job(entry.cfg.forge_id, ev)
+                let job_id = job.job_id.clone()
+                let runner_name = "acr-$job_id"
+                let jit_res = try acr_forge.mint_jit_config(
+                    entry.cfg,
+                    runner_name,
+                    ev.labels.view_of(),
+                )
+                match move jit_res {
+                    .Ok(jit_cfg) => {
+                        let encoded_jit = jit_cfg.encoded_jit_config.expose().to_owned()
+                        let persist_res = std.sync.Shared.with_mutex<
+                            acr_net.HubHttpHandler,
+                            Result<(), sql.Error>,
+                        >(shared, { mut h =>
+                            if h.state.cluster.enqueue_job(move job) {
+                                h.state.set_job_jit(job_id, encoded_jit)
+                                h.state.tick_counter += 1
+                                h.state.schedule_and_dispatch(now_s)
+                                let ev_res = try acr_store.append_event(
+                                    h.state.tick_counter,
+                                    "ForgeJobQueued",
+                                    "{\"job_id\":\"$job_id\"}",
+                                    (now_s * 1000).to_i64(),
+                                )
+                                if ev_res is .Err(ev_err) {
+                                    return .Err(ev_err)
+                                }
+                                try acr_store.save_cluster_snapshot(h.state.cluster)
+                            } else {
+                                .Ok(())
+                            }
+                        })
+                        if persist_res is .Err(sql_err) {
+                            std.sys.Stdio.eprintln(
+                                "acr hub forge snapshot error: ${describe_sql_error(sql_err)}",
+                            )
+                        }
+                        let ack_res = try acr_forge.ack_message(sess, ev.message_id, 5_000)
+                        if ack_res is .Err(ack_err) {
+                            std.sys.Stdio.eprintln(
+                                "acr hub forge '${entry.cfg.forge_id}' ack failed: ${ack_err.message}",
+                            )
+                        }
+                    }
+                    .Err(mint_err) => {
+                        std.sys.Stdio.eprintln(
+                            "acr hub forge '${entry.cfg.forge_id}' JIT mint failed for '$job_id': ${mint_err.message}",
+                        )
+                    }
+                }
+            }
+            .JobCancelled => {
+                let cancel_id = ev.external_job_id.clone()
+                if !cancel_id.is_empty() {
+                    let _ = std.sync.Shared.with_mutex<
+                        acr_net.HubHttpHandler,
+                        Result<(), sql.Error>,
+                    >(shared, { mut h =>
+                        let _ = h.state.cluster.cancel_job(cancel_id)
+                        h.state.tick_counter += 1
+                        try acr_store.save_cluster_snapshot(h.state.cluster)
+                    })
+                }
+                let ack_res = try acr_forge.ack_message(sess, ev.message_id, 5_000)
+                if ack_res is .Err(ack_err) {
+                    std.sys.Stdio.eprintln(
+                        "acr hub forge '${entry.cfg.forge_id}' ack failed: ${ack_err.message}",
+                    )
+                }
+            }
+            .JobStarted | .JobCompleted => {
+                let ack_res = try acr_forge.ack_message(sess, ev.message_id, 5_000)
+                if ack_res is .Err(ack_err) {
+                    std.sys.Stdio.eprintln(
+                        "acr hub forge '${entry.cfg.forge_id}' ack failed: ${ack_err.message}",
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// `acr hub` Live Entry Point
+// ============================================================================
+
+/// Entry point for `acr hub ...` (`args` excludes the leading `"hub"` token).
+pub fn run_hub(args: [str]) -> u8
+    needs {
+        http.Client,
+        crypto.Crypto,
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Stdio,
+    }
+    fails { std.sys.IoError, sql.Error } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out(hub_usage_text())?
+        return 0
+    }
+
+    let cfg = if find_flag_value(args, "--config") is .Some(path) {
+        acr_config.load_file(path) catch {
+            acr_config.ConfigError { message } => {
+                std.sys.Stdio.eprintln("config error: $message")
+                return 2
+            }
+        }
+    } else {
+        let base = acr_config.AcrConfig.default_solo()
+        base.mode = .Hub
+        base
+    }
+
+    if find_flag_value(args, "--cluster") is .Some(cid) {
+        if !cid.trim().is_empty() {
+            cfg.cluster_id = cid.trim()
+        }
+    }
+    if find_flag_value(args, "--listen") is .Some(listen_ov) {
+        if !listen_ov.trim().is_empty() {
+            cfg.hub_listen = listen_ov.trim()
+        }
+    }
+    if find_flag_value(args, "--db") is .Some(db_ov) {
+        if !db_ov.trim().is_empty() {
+            cfg.db_path = db_ov.trim()
+        }
+    }
+
+    cfg.validate() catch {
+        acr_config.ConfigError { message } => {
+            std.sys.Stdio.eprintln("config validation error: $message")
+            return 2
+        }
+    }
+
+    let poll_ms = match parse_u64_flag(args, "--poll-ms", 250u64) {
+        .Ok(ms) => if ms == 0 { 250u64 } else { ms }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let max_ticks = match parse_u64_flag(args, "--max-ticks", 0u64) {
+        .Ok(n) => n
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let allow_local_enqueue = has_flag(args, "--allow-local-enqueue")
+
+    let hub_key_path = match find_flag_value(args, "--hub-key") {
+        .Some(p) => p.trim()
+        .None => {
+            if cfg.db_path == ":memory:" {
+                "/tmp/acr-hub-mem.key"
+            } else {
+                "${cfg.db_path}.hub.key"
+            }
+        }
+    }
+
+    if has_flag(args, "--dry-run") {
+        std.sys.Stdio.write_out(
+            "acr hub initialized (cluster=${cfg.cluster_id}, listen=${cfg.hub_listen}, db=${cfg.db_path}, key=$hub_key_path, allow_local_enqueue=$allow_local_enqueue)\n",
+        )?
+        std.sys.Stdio.write_out(
+            "dry-run complete: config valid, fencing=${cfg.fencing.heartbeat_interval_secs}s/${cfg.fencing.hub_disconnect_timeout_secs}s/${cfg.fencing.spoke_self_fence_timeout_secs}s/${cfg.fencing.hub_force_reclaim_timeout_secs}s\n",
+        )?
+        return 0
+    }
+
+    let (bind_host, listen_addr) = match parse_hub_listen_addr(cfg.hub_listen) {
+        .Ok(pair) => move pair
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+
+    let hub_key = match load_or_create_signing_key(hub_key_path, 1u32) {
+        .Ok(k) => move k
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let hub_pubkey_fp = hub_key.pubkey_fp_hex.clone()
+
+    let db_path = cfg.db_path.clone()
+    let cluster_id = cfg.cluster_id.clone()
+    ensure_parent_dir(db_path)
+
+    provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+        acr_store.init_schema()?
+        let recovered = acr_store.load_recovery_state()?
+        let violations = recovered.check_invariants()
+        assert violations.is_empty()
+
+        let options = acr_net.HubRuntimeOptions {
+            allow_local_enqueue,
+            heartbeat_interval_secs: cfg.fencing.heartbeat_interval_secs,
+            hub_disconnect_timeout_secs: cfg.fencing.hub_disconnect_timeout_secs,
+            spoke_self_fence_timeout_secs: cfg.fencing.spoke_self_fence_timeout_secs,
+            hub_force_reclaim_timeout_secs: cfg.fencing.hub_force_reclaim_timeout_secs,
+            auto_force_reclaim: cfg.fencing.auto_force_reclaim_dead_spokes,
+        }
+        let rt = acr_net.HubRuntimeState.from_recovered(
+            cluster_id,
+            move recovered,
+            move hub_key,
+            options,
+        )
+        let handler = acr_net.HubHttpHandler.new(move rt)
+        let shared = std.sync.Shared.new_mutex<acr_net.HubHttpHandler>(move handler)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let pollers = build_forge_pollers(cfg.forges.view_of())
+        let poller_hub = std.sync.Shared.new_mutex<ForgePollerHub>(ForgePollerHub {
+            entries: move pollers,
+            ticks: 0,
+        })
+        defer std.sync.Shared.release_mutex(move poller_hub)
+
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let actual_port = std.sys.Net.local_port(listener)?
+
+        std.sys.Stdio.write_out(
+            "acr hub listening on http://$bind_host:$actual_port (cluster=$cluster_id, db=$db_path, pubkey_fp=$hub_pubkey_fp)\n",
+        )?
+
+        acr_net.serve_hub_on(
+            listener,
+            shared,
+            http.Config { max_body: acr_net.HUB_MAX_BODY_BYTES },
+            256u64,
+            poll_ms,
+            { _now_ms =>
+                let now_s = wall_clock_secs()
+                let _ = std.sync.Shared.with_mutex<
+                    acr_net.HubHttpHandler,
+                    Result<(), sql.Error>,
+                >(shared, { mut h =>
+                    try h.tick_persisted(now_s)
+                })
+                std.sync.Shared.with_mutex<ForgePollerHub, http.TickAction>(
+                    poller_hub,
+                    { mut ph =>
+                        ph.ticks += 1
+                        let idx: u64 = 0
+                        while idx < ph.entries.len() {
+                            poll_single_forge_entry(mut ph.entries[idx], shared, now_s)
+                            idx += 1
+                        }
+                        if max_ticks > 0 && ph.ticks >= max_ticks {
+                            http.TickAction.Stop
+                        } else {
+                            http.TickAction.Continue
+                        }
+                    },
+                )
+            },
+        )?
+    }
+    0
+}

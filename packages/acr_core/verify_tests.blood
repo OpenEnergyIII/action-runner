@@ -1,0 +1,628 @@
+namespace acr_core
+
+priv fn linux_vm_spoke(id: str, mem_mb: u64) -> SpokeRecord {
+    SpokeRecord {
+        spoke_id: id.clone(),
+        host_os: .Linux,
+        arch: .X86_64,
+        driver_id: "firecracker",
+        supports_strict_vm: true,
+        labels: ["self-hosted", "linux", "x64"],
+        total: Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 100_000 },
+        free: Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 100_000 },
+        max_darwin_vms: 0,
+        online: true,
+        draining: false,
+        fenced: false,
+    }
+}
+
+priv fn linux_oci_spoke(id: str, mem_mb: u64) -> SpokeRecord {
+    SpokeRecord {
+        spoke_id: id.clone(),
+        host_os: .Linux,
+        arch: .X86_64,
+        driver_id: "systemd_nspawn",
+        supports_strict_vm: false,
+        labels: ["self-hosted", "linux", "x64"],
+        total: Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 100_000 },
+        free: Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 100_000 },
+        max_darwin_vms: 0,
+        online: true,
+        draining: false,
+        fenced: false,
+    }
+}
+
+priv fn mac_mini_spoke(id: str, mem_mb: u64) -> SpokeRecord {
+    SpokeRecord {
+        spoke_id: id.clone(),
+        host_os: .Darwin,
+        arch: .Aarch64,
+        driver_id: "darwin_vz",
+        supports_strict_vm: true,
+        labels: ["self-hosted", "macos", "arm64", "linux"],
+        total: Resources { cpu_milli: 10000, mem_mb: mem_mb, disk_mb: 200_000 },
+        free: Resources { cpu_milli: 10000, mem_mb: mem_mb, disk_mb: 200_000 },
+        max_darwin_vms: 2,
+        online: true,
+        draining: false,
+        fenced: false,
+    }
+}
+
+priv fn sample_job(
+    id: str,
+    os: OsFamily,
+    arch: CpuArch,
+    move labels: Vec<str>,
+    mem_mb: u64,
+    untrusted_fork: bool,
+) -> JobRecord {
+    JobRecord {
+        job_id: id.clone(),
+        forge_id: "github-main",
+        repo_full_name: "acme/demo",
+        required_os: os,
+        required_arch: arch,
+        required_labels: move labels,
+        resources: Resources { cpu_milli: 2000, mem_mb: mem_mb, disk_mb: 10_000 },
+        is_untrusted_fork: untrusted_fork,
+        base_branch: "main",
+        head_scope: if untrusted_fork { "pr-99" } else { "main" },
+        status: .Queued,
+        retry_count: 0,
+        max_retries: 2,
+    }
+}
+
+test "best fit bin packing and non-darwin preference for linux jobs" {
+    let c = ClusterState.new()
+    let _ = c.register_or_update_spoke(linux_vm_spoke("linux-big", 16384))
+    let _ = c.register_or_update_spoke(linux_vm_spoke("linux-tight", 4096))
+    let _ = c.register_or_update_spoke(mac_mini_spoke("mac-01", 8192))
+
+    assert c.enqueue_job(sample_job("j1", .Linux, .Any, ["self-hosted", "linux"], 2048, false))
+    let fx = c.assign_one()
+    assert fx.len() == 1
+    assert c.leases.len() == 1
+    // Must pick linux-tight (smaller remaining RAM) and never consume scarce Mac slot first.
+    assert c.leases[0].spoke_id == "linux-tight"
+    assert c.check_invariants().is_empty()
+}
+
+test "apple darwin SLA caps at 2 macOS VMs while allowing surplus Linux ARM64 overflow" {
+    let c = ClusterState.new()
+    // Even if a misconfigured host advertises 4 Darwin slots, core clamps to APPLE_MAX_DARWIN_VMS (2).
+    let mac = mac_mini_spoke("mac-mini-01", 24576)
+    mac.max_darwin_vms = 4
+    let _ = c.register_or_update_spoke(move mac)
+    assert c.spokes[0].max_darwin_vms == 2
+
+    assert c.enqueue_job(sample_job("mac-1", .Darwin, .Aarch64, ["macos"], 4096, false))
+    assert c.enqueue_job(sample_job("mac-2", .Darwin, .Aarch64, ["macos"], 4096, false))
+    assert c.enqueue_job(sample_job("mac-3", .Darwin, .Aarch64, ["macos"], 4096, false))
+    assert c.enqueue_job(sample_job("lin-arm-1", .Linux, .Aarch64, ["linux", "arm64"], 4096, false))
+
+    assert c.assign_one().len() == 1
+    assert c.assign_one().len() == 1
+    // 3rd macOS job cannot run (Apple SLA cap = 2), so scheduler leaps to surplus Linux ARM64 job!
+    let third = c.assign_one()
+    assert third.len() == 1
+    assert c.leases[2].job_id == "lin-arm-1"
+    assert c.leases[2].guest_os == .Linux
+    assert c.active_darwin_leases("mac-mini-01") == 2
+    assert c.assign_one().is_empty()
+    assert c.check_invariants().is_empty()
+}
+
+test "untrusted fork PR refuses non-VM spoke and requires hardware isolation" {
+    let c = ClusterState.new()
+    let _ = c.register_or_update_spoke(linux_oci_spoke("nspawn-only", 16384))
+    assert c.enqueue_job(sample_job("fork-pr", .Linux, .X86_64, ["linux"], 2048, true))
+    assert c.assign_one().is_empty()
+
+    let _ = c.register_or_update_spoke(linux_vm_spoke("kvm-01", 16384))
+    let fx = c.assign_one()
+    assert fx.len() == 1
+    assert c.leases[0].spoke_id == "kvm-01"
+    assert c.leases[0].strict_vm_isolation == true
+    assert c.leases[0].cache_policy.write_namespace == "isolated/acme/demo/fork/pr-99"
+    assert c.leases[0].cache_policy.read_namespaces.len() == 2
+    assert c.leases[0].cache_policy.read_namespaces[0] == "isolated/acme/demo/fork/pr-99"
+    assert c.leases[0].cache_policy.read_namespaces[1] == "protected/acme/demo/main"
+    assert c.check_invariants().is_empty()
+}
+
+test "mint failure rollback and capacity refresh preserve budget" {
+    let c = ClusterState.new()
+    let _ = c.register_or_update_spoke(linux_vm_spoke("s1", 8192))
+    assert c.enqueue_job(sample_job("j1", .Linux, .X86_64, ["linux"], 4096, false))
+    assert c.assign_one().len() == 1
+    assert c.spokes[0].free.mem_mb == 4096
+
+    // Re-registering with higher capacity must preserve active 4096 MB lease allocation.
+    let bigger = linux_vm_spoke("s1", 12288)
+    assert c.register_or_update_spoke(move bigger).is_empty()
+    assert c.spokes[0].free.mem_mb == 8192
+    assert c.check_invariants().is_empty()
+
+    // Shrinking below active allocation must be rejected cleanly.
+    let too_small = linux_vm_spoke("s1", 2048)
+    assert c.register_or_update_spoke(move too_small).len() == 1
+    assert c.spokes[0].total.mem_mb == 12288
+
+    // Minting failure refunds budget and returns job to Queued.
+    assert c.forge_jit_mint_failed("j1", 1)
+    assert c.leases.is_empty()
+    assert c.jobs[0].status == .Queued
+    assert c.spokes[0].free.mem_mb == 12288
+    assert c.check_invariants().is_empty()
+}
+
+test "permanent spoke death self-fence and force reclaim prevent split-brain" {
+    let c = ClusterState.new()
+    let _ = c.register_or_update_spoke(linux_vm_spoke("s1", 8192))
+    let _ = c.register_or_update_spoke(linux_vm_spoke("s2", 8192))
+    assert c.enqueue_job(sample_job("j1", .Linux, .X86_64, ["linux"], 4096, false))
+    assert c.assign_one().len() == 1
+    assert c.forge_jit_minted("j1", 1).len() == 1
+    assert c.ack_lease_start("j1", "s1", 1)
+
+    assert c.spoke_disconnect("s1")
+    // Force reclaim MUST be refused before Spoke passes self-fence horizon!
+    assert !c.force_reclaim_fenced_lease("j1", "s1", 1)
+
+    assert c.mark_spoke_fenced("s1")
+    assert c.force_reclaim_fenced_lease("j1", "s1", 1)
+    assert c.jobs[0].status == .Queued
+
+    // Job now safely re-schedules on healthy Spoke s2 with generation 2!
+    assert c.assign_one().len() == 1
+    assert c.leases[0].spoke_id == "s2"
+    assert c.leases[0].generation == 2
+    assert c.check_invariants().is_empty()
+}
+
+// ============================================================================
+// EXHAUSTIVE FORMAL VERIFICATION VIA BLOOD `pkg/verify` (`Spec.explore`)
+// ============================================================================
+// Models 3 Jobs (0: Linux trusted, 1: Linux untrusted fork, 2: Darwin macOS)
+// across 3 Spokes (0: Linux KVM VM, 1: Linux non-VM container, 2: Mac mini Darwin)
+// tracking BOTH Hub logical leases AND physical running VMs to prove:
+//   - BudgetConservation
+//   - AppleDarwinSlaLimit (logical + physical <= 2)
+//   - AtMostOneLeasePerJob & NoPhysicalSplitBrain
+//   - EveryPhysicalVmTracked
+//   - UntrustedForkHardwareIsolation
+//   - NoActiveLeaseForTerminalJob
+
+// Job states: 0=Queued, 1=Leased, 2=Running, 3=Done, 4=Cancelled
+// Lease phase: 0=None, 1=Minting, 2=PendingAck, 3=Active, 4=Reclaiming
+// Spoke index in lease/phys: 0..2 when active, 255=None
+@derive(Eq, Hash, Copy, Show)
+struct SchedState {
+    job_st: [u8; 3],
+    lease_phase: [u8; 3],
+    lease_spoke: [u8; 3],
+    lease_gen: [u8; 3],
+    phys_spoke: [u8; 3],
+    phys_gen: [u8; 3],
+    spoke_online: [bool; 3],
+    spoke_fenced: [bool; 3],
+    spoke_free_slots: [u8; 3],
+    next_gen: u8,
+}
+
+@derive(Eq, Hash, Copy, Show)
+enum SchedAction {
+    Assign { j: u8, s: u8 },
+    JitMinted { j: u8 },
+    JitFailed { j: u8 },
+    AckStart { j: u8 },
+    BootFailed { j: u8 },
+    Complete { j: u8 },
+    Cancel { j: u8 },
+    Disconnect { s: u8 },
+    SelfFence { s: u8 },
+    Reconnect { s: u8 },
+    ReclaimOnline { j: u8 },
+    ForceReclaimFenced { j: u8 },
+}
+
+@derive(Copy)
+struct SchedulerModel {
+    max_gen: u8,
+}
+
+priv fn model_spoke_cap(s: u8) -> u8 {
+    if s == 2 { 2 } else { 2 }
+}
+
+priv fn model_is_darwin_job(j: u8) -> bool { j == 2 }
+priv fn model_is_fork_job(j: u8) -> bool { j == 1 }
+priv fn model_is_darwin_spoke(s: u8) -> bool { s == 2 }
+priv fn model_is_strict_vm_spoke(s: u8) -> bool { s == 0 || s == 2 }
+
+priv fn model_darwin_leases_on(st: SchedState, s: u8) -> u8 {
+    let n: u8 = 0
+    for j in 0u64..3 {
+        if st.lease_phase[j] != 0 && st.lease_spoke[j] == s && model_is_darwin_job(j.to_u8()) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn model_can_assign(st: SchedState, j: u8, s: u8, max_gen: u8) -> bool {
+    let ji = j.to_u64()
+    let si = s.to_u64()
+    if st.job_st[ji] != 0 || st.lease_phase[ji] != 0 || st.next_gen > max_gen {
+        return false
+    }
+    if !st.spoke_online[si] || st.spoke_fenced[si] || st.spoke_free_slots[si] == 0 {
+        return false
+    }
+    if model_is_darwin_job(j) && !model_is_darwin_spoke(s) {
+        return false
+    }
+    if model_is_fork_job(j) && !model_is_strict_vm_spoke(s) {
+        return false
+    }
+    if model_is_darwin_job(j) && model_darwin_leases_on(st, s) >= 2 {
+        return false
+    }
+    true
+}
+
+impl verify.Model<SchedState, SchedAction> for SchedulerModel {
+    fn init(_m: Self, mut out: Vec<SchedState>) {
+        out.push(SchedState {
+            job_st: [0, 0, 0],
+            lease_phase: [0, 0, 0],
+            lease_spoke: [255, 255, 255],
+            lease_gen: [0, 0, 0],
+            phys_spoke: [255, 255, 255],
+            phys_gen: [0, 0, 0],
+            spoke_online: [true, true, true],
+            spoke_fenced: [false, false, false],
+            spoke_free_slots: [2, 2, 2],
+            next_gen: 1,
+        })
+    }
+
+    fn actions(m: Self, st: SchedState, mut out: Vec<SchedAction>) {
+        for j in 0u8..3 {
+            let ji = j.to_u64()
+            for s in 0u8..3 {
+                if model_can_assign(st, j, s, m.max_gen) {
+                    out.push(.Assign { j: j, s: s })
+                }
+            }
+            let ph = st.lease_phase[ji]
+            let sp = st.lease_spoke[ji]
+            if ph == 1 {
+                if sp < 3 && st.spoke_online[sp.to_u64()] && st.job_st[ji] == 1 {
+                    out.push(.JitMinted { j: j })
+                }
+                out.push(.JitFailed { j: j })
+            }
+            if ph == 2 && sp < 3 && st.spoke_online[sp.to_u64()] {
+                if !st.spoke_fenced[sp.to_u64()] && st.job_st[ji] == 1 {
+                    out.push(.AckStart { j: j })
+                }
+                out.push(.BootFailed { j: j })
+            }
+            if ph == 3 && sp < 3 && st.spoke_online[sp.to_u64()] && st.job_st[ji] == 2 && st.phys_spoke[ji] == sp {
+                out.push(.Complete { j: j })
+            }
+            if st.job_st[ji] == 0 || st.job_st[ji] == 1 || st.job_st[ji] == 2 {
+                out.push(.Cancel { j: j })
+            }
+            if ph == 4 && sp < 3 {
+                if st.spoke_online[sp.to_u64()] {
+                    out.push(.ReclaimOnline { j: j })
+                } else if st.spoke_fenced[sp.to_u64()] {
+                    out.push(.ForceReclaimFenced { j: j })
+                }
+            }
+        }
+        for s in 0u8..3 {
+            let si = s.to_u64()
+            if st.spoke_online[si] {
+                out.push(.Disconnect { s: s })
+            } else {
+                if !st.spoke_fenced[si] {
+                    out.push(.SelfFence { s: s })
+                }
+                out.push(.Reconnect { s: s })
+            }
+        }
+    }
+
+    fn step(m: Self, st: SchedState, a: SchedAction) -> Option<SchedState> {
+        let next = st
+        match a {
+            .Assign { j, s } => {
+                if !model_can_assign(st, j, s, m.max_gen) { return .None }
+                let ji = j.to_u64()
+                let si = s.to_u64()
+                next.job_st[ji] = 1
+                next.lease_phase[ji] = 1
+                next.lease_spoke[ji] = s
+                next.lease_gen[ji] = next.next_gen
+                next.next_gen += 1
+                next.spoke_free_slots[si] -= 1
+                .Some(next)
+            }
+            .JitMinted { j } => {
+                let ji = j.to_u64()
+                let sp = next.lease_spoke[ji]
+                if next.lease_phase[ji] != 1 || sp >= 3 || !next.spoke_online[sp.to_u64()] { return .None }
+                next.lease_phase[ji] = 2
+                .Some(next)
+            }
+            .JitFailed { j } => {
+                let ji = j.to_u64()
+                let sp = next.lease_spoke[ji]
+                if next.lease_phase[ji] != 1 || sp >= 3 { return .None }
+                next.lease_phase[ji] = 0
+                next.lease_spoke[ji] = 255
+                next.lease_gen[ji] = 0
+                next.spoke_free_slots[sp.to_u64()] += 1
+                if next.job_st[ji] == 1 { next.job_st[ji] = 0 }
+                .Some(next)
+            }
+            .AckStart { j } => {
+                let ji = j.to_u64()
+                let sp = next.lease_spoke[ji]
+                if next.lease_phase[ji] != 2 || sp >= 3 || !next.spoke_online[sp.to_u64()] || next.spoke_fenced[sp.to_u64()] { return .None }
+                next.lease_phase[ji] = 3
+                next.job_st[ji] = 2
+                next.phys_spoke[ji] = sp
+                next.phys_gen[ji] = next.lease_gen[ji]
+                .Some(next)
+            }
+            .BootFailed { j } => {
+                let ji = j.to_u64()
+                let sp = next.lease_spoke[ji]
+                if next.lease_phase[ji] != 2 || sp >= 3 { return .None }
+                next.lease_phase[ji] = 0
+                next.lease_spoke[ji] = 255
+                next.lease_gen[ji] = 0
+                next.spoke_free_slots[sp.to_u64()] += 1
+                if next.job_st[ji] == 1 { next.job_st[ji] = 0 }
+                .Some(next)
+            }
+            .Complete { j } => {
+                let ji = j.to_u64()
+                let sp = next.lease_spoke[ji]
+                if next.lease_phase[ji] != 3 || sp >= 3 || next.phys_spoke[ji] != sp { return .None }
+                next.lease_phase[ji] = 0
+                next.lease_spoke[ji] = 255
+                next.lease_gen[ji] = 0
+                next.phys_spoke[ji] = 255
+                next.phys_gen[ji] = 0
+                next.spoke_free_slots[sp.to_u64()] += 1
+                next.job_st[ji] = 3
+                .Some(next)
+            }
+            .Cancel { j } => {
+                let ji = j.to_u64()
+                if next.job_st[ji] >= 3 { return .None }
+                next.job_st[ji] = 4
+                if next.lease_phase[ji] != 0 {
+                    next.lease_phase[ji] = 4
+                }
+                .Some(next)
+            }
+            .Disconnect { s } => {
+                let si = s.to_u64()
+                if !next.spoke_online[si] { return .None }
+                next.spoke_online[si] = false
+                for j in 0u64..3 {
+                    if next.lease_phase[j] != 0 && next.lease_spoke[j] == s {
+                        next.lease_phase[j] = 4
+                    }
+                }
+                .Some(next)
+            }
+            .SelfFence { s } => {
+                let si = s.to_u64()
+                if next.spoke_online[si] || next.spoke_fenced[si] { return .None }
+                next.spoke_fenced[si] = true
+                // Local watchdog kills ALL physical VMs on Spoke s before Hub force-reclaim!
+                for j in 0u64..3 {
+                    if next.phys_spoke[j] == s {
+                        next.phys_spoke[j] = 255
+                        next.phys_gen[j] = 0
+                    }
+                }
+                .Some(next)
+            }
+            .Reconnect { s } => {
+                let si = s.to_u64()
+                if next.spoke_online[si] { return .None }
+                next.spoke_online[si] = true
+                next.spoke_fenced[si] = false
+                .Some(next)
+            }
+            .ReclaimOnline { j } => {
+                let ji = j.to_u64()
+                let sp = next.lease_spoke[ji]
+                if next.lease_phase[ji] != 4 || sp >= 3 || !next.spoke_online[sp.to_u64()] { return .None }
+                next.lease_phase[ji] = 0
+                next.lease_spoke[ji] = 255
+                next.lease_gen[ji] = 0
+                if next.phys_spoke[ji] == sp {
+                    next.phys_spoke[ji] = 255
+                    next.phys_gen[ji] = 0
+                }
+                next.spoke_free_slots[sp.to_u64()] += 1
+                if next.job_st[ji] == 1 || next.job_st[ji] == 2 { next.job_st[ji] = 0 }
+                .Some(next)
+            }
+            .ForceReclaimFenced { j } => {
+                let ji = j.to_u64()
+                let sp = next.lease_spoke[ji]
+                if next.lease_phase[ji] != 4 || sp >= 3 || next.spoke_online[sp.to_u64()] || !next.spoke_fenced[sp.to_u64()] { return .None }
+                next.lease_phase[ji] = 0
+                next.lease_spoke[ji] = 255
+                next.lease_gen[ji] = 0
+                next.spoke_free_slots[sp.to_u64()] += 1
+                if next.job_st[ji] == 1 || next.job_st[ji] == 2 { next.job_st[ji] = 0 }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, st: SchedState, mut broken: Vec<verify.FailureId>) {
+        // 1. BudgetConservation & AppleDarwinSlaLimit
+        for s in 0u8..3 {
+            let si = s.to_u64()
+            let used: u8 = 0
+            let darwin_log: u8 = 0
+            let darwin_phys: u8 = 0
+            for j in 0u64..3 {
+                if st.lease_phase[j] != 0 && st.lease_spoke[j] == s {
+                    used += 1
+                    if model_is_darwin_job(j.to_u8()) { darwin_log += 1 }
+                }
+                if st.phys_spoke[j] == s && model_is_darwin_job(j.to_u8()) {
+                    darwin_phys += 1
+                }
+            }
+            if st.spoke_free_slots[si] + used != model_spoke_cap(s) {
+                broken.push(verify.FailureId.invariant("BudgetConservation", .Custom("slot_leak")))
+            }
+            if model_is_darwin_spoke(s) {
+                if darwin_log > 2 || darwin_phys > 2 {
+                    broken.push(verify.FailureId.invariant("AppleDarwinSlaLimit", .Custom("darwin_gt_2")))
+                }
+            } else if darwin_log > 0 || darwin_phys > 0 {
+                broken.push(verify.FailureId.invariant("AppleDarwinSlaLimit", .Custom("darwin_on_linux")))
+            }
+        }
+
+        // 2. EveryPhysicalVmTracked, UntrustedForkHardwareIsolation, NoActiveLeaseForTerminalJob
+        for j in 0u64..3 {
+            if st.phys_spoke[j] < 3 {
+                if st.lease_phase[j] == 0
+                    || st.lease_spoke[j] != st.phys_spoke[j]
+                    || st.lease_gen[j] != st.phys_gen[j]
+                {
+                    broken.push(verify.FailureId.invariant("EveryPhysicalVmTracked", .Custom("untracked_phys_vm")))
+                }
+            }
+            if st.lease_phase[j] != 0 {
+                if model_is_fork_job(j.to_u8()) && !model_is_strict_vm_spoke(st.lease_spoke[j]) {
+                    broken.push(verify.FailureId.invariant("UntrustedForkHardwareIsolation", .Custom("fork_on_non_vm")))
+                }
+                if (st.job_st[j] == 3 || st.job_st[j] == 4) && st.lease_phase[j] != 4 {
+                    broken.push(verify.FailureId.invariant("NoActiveLeaseForTerminalJob", .Custom("terminal_active_lease")))
+                }
+            }
+        }
+    }
+}
+
+test "formal model check: scheduler fencing, budget, Apple SLA, and fork isolation" {
+    let spec = verify.spec<SchedulerModel, SchedState, SchedAction>(SchedulerModel { max_gen: 2 })
+    let space = spec.explore(verify.ExploreOptions {
+        name: "acr_scheduler_safety",
+        max_states: .Some(250_000),
+    })
+    assert space.states_len() > 100
+}
+
+// ============================================================================
+// EXHAUSTIVE FORMAL VERIFICATION: CACHE ANTI-POISONING MODEL
+// ============================================================================
+// Namespaces: 0=protected/main, 1=isolated/fork-pr
+// Cache states: 0=Clean, 1=Trusted, 2=PoisonedByUntrusted
+@derive(Eq, Hash, Copy, Show)
+struct CacheState {
+    clock: u8,
+    trusted_tok_revoked: bool,
+    fork_tok_revoked: bool,
+    ns_state: [u8; 2],
+}
+
+@derive(Eq, Hash, Copy, Show)
+enum CacheAction {
+    WriteWithToken { spoke: u8, is_fork_tok: bool, target_ns: u8 },
+    RevokeForkToken,
+    AdvanceClock,
+}
+
+@derive(Copy)
+struct CacheIsolationModel {}
+
+impl verify.Model<CacheState, CacheAction> for CacheIsolationModel {
+    fn init(_m: Self, mut out: Vec<CacheState>) {
+        out.push(CacheState {
+            clock: 0,
+            trusted_tok_revoked: false,
+            fork_tok_revoked: false,
+            ns_state: [0, 0],
+        })
+    }
+
+    fn actions(_m: Self, st: CacheState, mut out: Vec<CacheAction>) {
+        for sp in 0u8..2 {
+            for ns in 0u8..2 {
+                out.push(.WriteWithToken { spoke: sp, is_fork_tok: false, target_ns: ns })
+                out.push(.WriteWithToken { spoke: sp, is_fork_tok: true, target_ns: ns })
+            }
+        }
+        if !st.fork_tok_revoked {
+            out.push(.RevokeForkToken)
+        }
+        if st.clock < 3 {
+            out.push(.AdvanceClock)
+        }
+    }
+
+    fn step(_m: Self, st: CacheState, a: CacheAction) -> Option<CacheState> {
+        let next = st
+        match a {
+            .WriteWithToken { spoke, is_fork_tok, target_ns } => {
+                // Trusted token bound to spoke 0, write_ns = 0, exp = 2.
+                // Fork token bound to spoke 1, write_ns = 1, exp = 2.
+                let expected_spoke: u8 = if is_fork_tok { 1 } else { 0 }
+                let allowed_write_ns: u8 = if is_fork_tok { 1 } else { 0 }
+                let revoked = if is_fork_tok { next.fork_tok_revoked } else { next.trusted_tok_revoked }
+                if spoke != expected_spoke || revoked || next.clock >= 2 || target_ns != allowed_write_ns {
+                    // Rejected write leaves state unchanged
+                    return .Some(next)
+                }
+                next.ns_state[target_ns.to_u64()] = if is_fork_tok { 2 } else { 1 }
+                .Some(next)
+            }
+            .RevokeForkToken => {
+                next.fork_tok_revoked = true
+                .Some(next)
+            }
+            .AdvanceClock => {
+                if next.clock >= 3 { return .None }
+                next.clock += 1
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, st: CacheState, mut broken: Vec<verify.FailureId>) {
+        if st.ns_state[0] == 2 {
+            broken.push(verify.FailureId.invariant("ProtectedBranchNeverPoisoned", .Custom("protected_poisoned")))
+        }
+    }
+}
+
+test "formal model check: protected branch cache can never be poisoned by fork PR" {
+    let spec = verify.spec<CacheIsolationModel, CacheState, CacheAction>(CacheIsolationModel {})
+    let space = spec.explore(verify.ExploreOptions {
+        name: "acr_cache_isolation",
+        max_states: .Some(5_000),
+    })
+    assert space.states_len() > 10
+}

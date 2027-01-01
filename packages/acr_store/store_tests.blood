@@ -1,0 +1,75 @@
+namespace acr_store
+
+test "sqlite schema initializes, checkpoints, and recovers Hub leases in Reclaiming phase" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let _ = append_event(1, "RegisterSpoke", r#"{"spoke_id":"home-01"}"#, 1700000000000)?
+        let _ = append_event(2, "AssignLease", r#"{"job_id":"j1","gen":1}"#, 1700000001000)?
+        assert count_events()? == 2
+
+        let c = acr_core.ClusterState.new()
+        let _ = c.register_or_update_spoke(acr_core.SpokeRecord {
+            spoke_id: "home-01",
+            host_os: .Linux,
+            arch: .X86_64,
+            driver_id: "firecracker",
+            supports_strict_vm: true,
+            labels: ["self-hosted", "linux", "x64"],
+            total: acr_core.Resources { cpu_milli: 8000, mem_mb: 16384, disk_mb: 100_000 },
+            free: acr_core.Resources { cpu_milli: 8000, mem_mb: 16384, disk_mb: 100_000 },
+            max_darwin_vms: 0,
+            online: true,
+            draining: false,
+            fenced: false,
+        })
+        let _ = c.enqueue_job(acr_core.JobRecord {
+            job_id: "j1",
+            forge_id: "github",
+            repo_full_name: "acme/app",
+            required_os: .Linux,
+            required_arch: .X86_64,
+            required_labels: ["self-hosted", "linux"],
+            resources: acr_core.Resources { cpu_milli: 2000, mem_mb: 4096, disk_mb: 10_000 },
+            is_untrusted_fork: true,
+            base_branch: "main",
+            head_scope: "pr-7",
+            status: .Queued,
+            retry_count: 0,
+            max_retries: 2,
+        })
+        let _ = c.assign_one()
+        let _ = c.forge_jit_minted("j1", 1)
+        let _ = c.ack_lease_start("j1", "home-01", 1)
+        save_cluster_snapshot(c)?
+        assert count_spokes()? == 1
+
+        // Simulate Hub SIGKILL + fresh restart recovery from SQLite WAL:
+        let recovered = load_recovery_state()?
+        assert recovered.next_generation == 2
+        assert recovered.spokes.len() == 1
+        assert !recovered.spokes[0].online
+        assert recovered.leases.len() == 1
+        assert recovered.leases[0].phase == .Reclaiming
+        assert recovered.check_invariants().is_empty()
+    }
+}
+
+test "spoke local crash ledger records boot before launch and cleans on teardown" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let _ = ledger_record_boot(LedgerEntry {
+            job_id: "j-42",
+            generation: 3,
+            driver_id: "firecracker",
+            instance_id: "fc-j-42",
+            socket_path: "/run/acr/j-42.sock",
+            ephemeral_disk_path: "/tmp/j-42.ext4",
+        })?
+        let entries = ledger_list()?
+        assert entries.len() == 1
+        assert entries[0].instance_id == "fc-j-42"
+
+        let _ = ledger_remove("j-42")?
+        assert ledger_list()?.is_empty()
+    }
+}

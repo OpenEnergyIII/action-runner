@@ -1,0 +1,969 @@
+namespace acr_cli
+
+priv fn spoke_usage_text() -> str {
+    """
+USAGE:
+  acr spoke [--config <spoke.toml>] [--hub <url>] [--node-id <id>] [--cluster <id>] [--driver <id>] [--labels <csv>] [--work-root <dir>] [--runner-cmd <cmd>] [--ledger-db <path>] [--join-token <json_or_path>] [--strict-vm <true|false>] [--poll-ms <ms>] [--once] [--once-idle] [--dry-run]
+"""
+}
+
+/// Outcome of processing a single `LaunchLease` command on a Spoke.
+@derive(Eq, Show)
+pub enum SpokeLaunchOutcome {
+    CompletedSync,
+    RunningAsync { handle: acr_sandbox.SandboxHandle },
+    BootFailed { reason: str },
+}
+
+/// Resolves `--driver` / `cfg.sandbox.driver` (`auto`, `exec_sandbox`, `oci`, `incus`,
+/// `firecracker`, `bloodvm`, `darwin_vz`, `systemd_nspawn`, `openshell`, `plugin`) into a
+/// concrete `acr_sandbox.UnifiedDriver` and enrollment `supports_strict_vm` capability flag.
+pub fn build_spoke_driver(
+    driver_arg: str,
+    cfg: acr_config.AcrConfig,
+    probe: acr_sandbox.HostProbe,
+    work_root: str,
+    runner_cmd: str,
+    strict_vm_override: Option<bool>,
+) -> Result<(str, acr_sandbox.UnifiedDriver, bool), str> {
+    let trimmed = driver_arg.trim()
+    let effective_id = if trimmed.is_empty() || trimmed == "auto" {
+        acr_sandbox.capabilities_for(acr_sandbox.select_driver_for_host(probe)).id
+    } else {
+        trimmed
+    }
+
+    match effective_id {
+        "exec_sandbox" | "exec" => {
+            let allow_strict = strict_vm_override ?? false
+            let eff_cmd = if runner_cmd.trim().is_empty() { "sh" } else { runner_cmd.clone() }
+            let drv = acr_sandbox.ExecSandboxDriver {
+                work_root: work_root.clone(),
+                runner_command: eff_cmd,
+                runner_args: [],
+                allow_strict_vm_for_testing: allow_strict,
+            }
+            let label = if effective_id == "exec" { "exec" } else { "exec_sandbox" }
+            .Ok((label, acr_sandbox.UnifiedDriver.Exec { driver: move drv }, allow_strict))
+        }
+        "oci" | "docker" | "podman" => {
+            let bin = if effective_id == "podman" {
+                "podman"
+            } else if effective_id == "docker" {
+                "docker"
+            } else if cfg.sandbox.oci_binary.trim().is_empty() {
+                "docker"
+            } else {
+                cfg.sandbox.oci_binary.trim()
+            }
+            let drv = acr_sandbox.OciDriver {
+                binary: bin,
+                runtime: cfg.sandbox.oci_runtime.clone(),
+                network_mode: "none",
+                state_dir: std.path.join(work_root, "oci"),
+            }
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("oci", acr_sandbox.UnifiedDriver.Oci { driver: move drv }, strict_vm))
+        }
+        "incus" => {
+            let use_vm = strict_vm_override ?? false
+            let sock = if cfg.sandbox.incus_socket.trim().is_empty() {
+                "/var/lib/incus/unix.socket"
+            } else {
+                cfg.sandbox.incus_socket.trim()
+            }
+            let drv = acr_sandbox.IncusDriver {
+                binary: "incus",
+                socket_path: sock,
+                profile: "incusci0",
+                use_vm,
+                state_dir: std.path.join(work_root, "incus"),
+            }
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("incus", acr_sandbox.UnifiedDriver.Incus { driver: move drv }, strict_vm))
+        }
+        "firecracker" => {
+            let vmm_bin = if cfg.sandbox.vmm_binary.trim().is_empty() {
+                "firecracker"
+            } else {
+                cfg.sandbox.vmm_binary.trim()
+            }
+            let fc_cfg = acr_sandbox.FirecrackerConfig {
+                vmm_binary: vmm_bin,
+                kernel_path: "/var/lib/acr/vmlinux",
+                rootfs_dir: "/var/lib/acr/images",
+                state_dir: std.path.join(work_root, "firecracker"),
+                apply_nftables: false,
+            }
+            let drv = acr_sandbox.FirecrackerDriver.new(fc_cfg)
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("firecracker", acr_sandbox.UnifiedDriver.Firecracker { driver: move drv }, strict_vm))
+        }
+        "bloodvm" => {
+            let fc_cfg = acr_sandbox.FirecrackerConfig {
+                vmm_binary: "bloodvm",
+                kernel_path: "/var/lib/acr/vmlinux",
+                rootfs_dir: "/var/lib/acr/images",
+                state_dir: std.path.join(work_root, "bloodvm"),
+                apply_nftables: false,
+            }
+            let drv = acr_sandbox.FirecrackerDriver.new(fc_cfg)
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("bloodvm", acr_sandbox.UnifiedDriver.Firecracker { driver: move drv }, strict_vm))
+        }
+        "darwin_vz" => {
+            let drv = acr_sandbox.DarwinVzDriver.new(
+                "/var/lib/acr/vz-bases",
+                std.path.join(work_root, "vz-clones"),
+            )
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("darwin_vz", acr_sandbox.UnifiedDriver.DarwinVz { driver: move drv }, strict_vm))
+        }
+        "systemd_nspawn" | "nspawn" => {
+            let drv = acr_sandbox.SystemdNspawnDriver {
+                nspawn_binary: "systemd-nspawn",
+                systemd_run_binary: "systemd-run",
+                machinectl_binary: "machinectl",
+                bridge_iface: "acrci0",
+                machines_dir: "/var/lib/machines",
+                state_dir: std.path.join(work_root, "nspawn"),
+            }
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("systemd_nspawn", acr_sandbox.UnifiedDriver.SystemdNspawn { driver: move drv }, strict_vm))
+        }
+        "openshell" => {
+            let drv = acr_sandbox.OpenShellDriver.new(std.path.join(work_root, "openshell"))
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("openshell", acr_sandbox.UnifiedDriver.OpenShell { driver: move drv }, strict_vm))
+        }
+        "plugin" => {
+            let sock = cfg.sandbox.plugin_socket.trim()
+            let drv = acr_sandbox.PluginDriver.new("acr-driver-plugin", sock)
+            let strict_vm = strict_vm_override ?? drv.capabilities().untrusted_fork_safe
+            .Ok(("plugin", acr_sandbox.UnifiedDriver.Plugin { driver: move drv }, strict_vm))
+        }
+        other => .Err(
+            "unsupported --driver '$other' (expected auto|exec_sandbox|oci|incus|firecracker|bloodvm|darwin_vz|systemd_nspawn|openshell|plugin)",
+        )
+    }
+}
+
+/// Sweeps any leftover crash-ledger instances on Spoke boot using `destroy_fenced`, removes
+/// cleaned ledger entries, and invokes `driver.sweep_orphans([])`.
+pub fn sweep_spoke_ledger(
+    driver: acr_sandbox.UnifiedDriver,
+) -> Result<u64, sql.Error> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let entries = try acr_store.ledger_list()
+    let list = match move entries {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let swept: u64 = 0
+    for entry in list {
+        let gen = if entry.generation >= 0 { entry.generation.to_u64() } else { 0u64 }
+        let handle = acr_sandbox.SandboxHandle {
+            job_id: entry.job_id.clone(),
+            generation: gen,
+            driver_id: entry.driver_id.clone(),
+            instance_id: entry.instance_id.clone(),
+            socket_path: entry.socket_path.clone(),
+            ephemeral_disk_path: entry.ephemeral_disk_path.clone(),
+        }
+        let destroy_res = try driver.destroy_fenced(handle)
+        if destroy_res is .Err(sb_err) {
+            std.sys.Stdio.eprintln(
+                "acr spoke ledger sweep warning for job '${entry.job_id}': ${sb_err.message}",
+            )
+        }
+        let rm_res = try acr_store.ledger_remove(entry.job_id)
+        if rm_res is .Err(sql_err) {
+            return .Err(sql_err)
+        }
+        swept += 1
+    }
+    let sweep_res = try driver.sweep_orphans([])
+    if sweep_res is .Err(sb_err) {
+        std.sys.Stdio.eprintln("acr spoke orphan sweep warning: ${sb_err.message}")
+    }
+    .Ok(swept)
+}
+
+priv fn destroy_handle_logged(
+    driver: acr_sandbox.UnifiedDriver,
+    handle: acr_sandbox.SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let res = try driver.destroy_fenced(handle)
+    if res is .Err(sb_err) {
+        std.sys.Stdio.eprintln(
+            "acr spoke destroy_fenced warning for job '${handle.job_id}': ${sb_err.message}",
+        )
+    }
+}
+
+/// Autonomously destroys all active sandboxes and clears `spoke_ledger` when Hub ACK silence
+/// reaches `spoke_self_fence_timeout_secs`.
+pub fn self_fence_active_sandboxes(
+    driver: acr_sandbox.UnifiedDriver,
+    mut active_handles: Vec<acr_sandbox.SandboxHandle>,
+) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for h in active_handles.view_of() {
+        destroy_handle_logged(driver, h)
+        let rm_res = try acr_store.ledger_remove(h.job_id)
+        if rm_res is .Err(sql_err) {
+            std.sys.Stdio.eprintln(
+                "acr spoke self-fence ledger cleanup error: ${describe_sql_error(sql_err)}",
+            )
+        }
+    }
+    active_handles.clear()
+    let _ = sweep_spoke_ledger(driver)
+}
+
+priv fn default_spoke_labels(probe: acr_sandbox.HostProbe) -> Vec<str> {
+    let labels: Vec<str> = ["self-hosted"]
+    match probe.host_os {
+        .Darwin => {
+            labels.push("darwin")
+            labels.push("macos")
+        }
+        .Linux => {
+            labels.push("linux")
+        }
+    }
+    match probe.arch {
+        .Aarch64 => {
+            labels.push("aarch64")
+            labels.push("arm64")
+        }
+        .X86_64 => {
+            labels.push("x86_64")
+            labels.push("x64")
+        }
+        .Any => {}
+    }
+    labels
+}
+
+priv fn send_lease_report_best_effort(
+    hub_url: str,
+    spoke_id: str,
+    job_id: str,
+    generation: u64,
+    kind: acr_net.LeaseReportKind,
+    detail: str,
+) -> bool needs { http.Client, std.sys.Stdio } {
+    let req = acr_net.LeaseReportRequest {
+        spoke_id: spoke_id.clone(),
+        job_id: job_id.clone(),
+        generation,
+        kind,
+        detail: detail.clone(),
+    }
+    match try acr_net.client_report(hub_url, req) {
+        .Ok(resp) => resp.ok
+        .Err(err) => {
+            std.sys.Stdio.eprintln(
+                "acr spoke report (${std.text.show(kind)}) failed for job '$job_id': ${err.message}",
+            )
+            false
+        }
+    }
+}
+
+/// Validates and executes a `LaunchLease` command with full defense-in-depth:
+/// 1. Verifies `SignedLeaseToken` signature, spoke pubkey fingerprint, expiry, and fork strict-VM claim.
+/// 2. Validates `acr_sandbox.validate_driver_for_spec` against local driver capabilities.
+/// 3. Records `acr_store.ledger_record_boot` BEFORE booting the sandbox.
+/// 4. Creates and starts the sandbox via `UnifiedDriver`.
+/// 5. Sends `AckStart`, inspects exit status, runs `destroy_fenced` + `ledger_remove` + `Completed` when done.
+pub fn execute_spoke_launch_lease(
+    hub_url: str,
+    spoke_id: str,
+    spoke_pubkey_fp: str,
+    spoke_ring: acr_crypto.KeyRing,
+    driver: acr_sandbox.UnifiedDriver,
+    sandbox_cfg: acr_config.SandboxConfig,
+    work_root: str,
+    cmd: acr_net.HubCommand,
+    now_s: u64,
+) -> SpokeLaunchOutcome
+    needs { http.Client, crypto.Crypto, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { sql.Error } {
+    // 1. Cryptographic lease token verification
+    let signed_res = try std.json.decode<acr_crypto.SignedLeaseToken>(cmd.signed_lease_json)
+    let .Ok(signed_token) = move signed_res else {
+        let reason = "malformed signed_lease_json"
+        let _ = send_lease_report_best_effort(
+            hub_url,
+            spoke_id,
+            cmd.job_id,
+            cmd.generation,
+            .BootFailed,
+            reason,
+        )
+        return .BootFailed { reason }
+    }
+
+    let verify_res = try acr_crypto.verify_lease_token(
+        spoke_ring,
+        signed_token,
+        spoke_pubkey_fp,
+        now_s.to_i64(),
+    )
+    let claims = match move verify_res {
+        .Ok(c) => move c
+        .Err(cerr) => {
+            let reason = "lease token verification failed: ${std.text.show(cerr)}"
+            let _ = send_lease_report_best_effort(
+                hub_url,
+                spoke_id,
+                cmd.job_id,
+                cmd.generation,
+                .BootFailed,
+                reason,
+            )
+            return .BootFailed { reason }
+        }
+    }
+
+    if claims.job_id != cmd.job_id
+        || claims.generation != cmd.generation
+        || claims.spoke_id != spoke_id
+        || (claims.is_untrusted_fork && (!claims.strict_vm_isolation || !cmd.strict_vm))
+    {
+        let reason = "lease token claims do not match command envelope"
+        let _ = send_lease_report_best_effort(
+            hub_url,
+            spoke_id,
+            cmd.job_id,
+            cmd.generation,
+            .BootFailed,
+            reason,
+        )
+        return .BootFailed { reason }
+    }
+
+    // 2. Build SandboxSpec and validate driver isolation tier
+    let guest_os: acr_core.OsFamily = if cmd.image_ref.contains("macos")
+        || cmd.image_ref.contains("darwin")
+    {
+        .Darwin
+    } else {
+        .Linux
+    }
+    let strict_vm_req = cmd.strict_vm || claims.strict_vm_isolation || claims.is_untrusted_fork
+    let spec = acr_sandbox.SandboxSpec {
+        job_id: cmd.job_id.clone(),
+        generation: cmd.generation,
+        guest_os,
+        resources: acr_core.Resources {
+            cpu_milli: 2000,
+            mem_mb: 2048,
+            disk_mb: 10_000,
+        },
+        image_ref: if cmd.image_ref.is_empty() { "acr-linux:default" } else { cmd.image_ref.clone() },
+        strict_vm_isolation: strict_vm_req,
+        egress_fence: acr_sandbox.EgressFence {
+            bridge_iface: "acrci0",
+            deny_rfc1918: sandbox_cfg.deny_rfc1918_egress,
+            deny_tailscale_cgnat: sandbox_cfg.deny_rfc1918_egress,
+            deny_cloud_metadata: true,
+            allow_endpoints: sandbox_cfg.egress_allow_endpoints.clone(),
+        },
+        jit_config_redacted: std.Redacted.new(cmd.jit_config.clone()),
+        cache_url: cmd.cache_url.clone(),
+    }
+
+    let caps = driver.capabilities()
+    let val_res = try acr_sandbox.validate_driver_for_spec(caps, spec)
+    if val_res is .Err(sb_err) {
+        let reason = sb_err.message.clone()
+        let _ = send_lease_report_best_effort(
+            hub_url,
+            spoke_id,
+            cmd.job_id,
+            cmd.generation,
+            .BootFailed,
+            reason,
+        )
+        return .BootFailed { reason }
+    }
+
+    // 3. Record durable crash-ledger entry BEFORE launching sandbox
+    let inst_res = try acr_sandbox.build_instance_id(caps.id, cmd.job_id, cmd.generation)
+    let .Ok(pre_instance_id) = move inst_res else {
+        let reason = "invalid job_id for sandbox instance"
+        let _ = send_lease_report_best_effort(
+            hub_url,
+            spoke_id,
+            cmd.job_id,
+            cmd.generation,
+            .BootFailed,
+            reason,
+        )
+        return .BootFailed { reason }
+    }
+
+    let _ = acr_store.ledger_record_boot(acr_store.LedgerEntry {
+        job_id: cmd.job_id.clone(),
+        generation: cmd.generation.to_i64(),
+        driver_id: caps.id.clone(),
+        instance_id: pre_instance_id.clone(),
+        socket_path: "",
+        ephemeral_disk_path: std.path.join(work_root, pre_instance_id),
+    })?
+
+    // 4. Create and start sandbox
+    let start_res = try driver.create_and_start(spec)
+    let handle = match move start_res {
+        .Ok(h) => move h
+        .Err(sb_err) => {
+            let _ = acr_store.ledger_remove(cmd.job_id)?
+            let reason = sb_err.message.clone()
+            let _ = send_lease_report_best_effort(
+                hub_url,
+                spoke_id,
+                cmd.job_id,
+                cmd.generation,
+                .BootFailed,
+                reason,
+            )
+            return .BootFailed { reason }
+        }
+    }
+
+    // Update ledger with exact handle paths returned by driver
+    let _ = acr_store.ledger_record_boot(acr_store.LedgerEntry {
+        job_id: handle.job_id.clone(),
+        generation: handle.generation.to_i64(),
+        driver_id: handle.driver_id.clone(),
+        instance_id: handle.instance_id.clone(),
+        socket_path: handle.socket_path.clone(),
+        ephemeral_disk_path: handle.ephemeral_disk_path.clone(),
+    })?
+
+    // 5. Report AckStart, check exit status, and complete or track asynchronously
+    let _ = send_lease_report_best_effort(
+        hub_url,
+        spoke_id,
+        handle.job_id,
+        handle.generation,
+        .AckStart,
+        "sandbox started",
+    )
+
+    let st_res = try driver.status(handle)
+    if st_res is .Ok(st) {
+        match st {
+            .Starting | .Running => {
+                return .RunningAsync { handle: move handle }
+            }
+            .Exited { code } => {
+                destroy_handle_logged(driver, handle)
+                let _ = acr_store.ledger_remove(handle.job_id)?
+                let _ = send_lease_report_best_effort(
+                    hub_url,
+                    spoke_id,
+                    handle.job_id,
+                    handle.generation,
+                    .Completed,
+                    "exit_code=$code",
+                )
+                return .CompletedSync
+            }
+            .Dead => {
+                destroy_handle_logged(driver, handle)
+                let _ = acr_store.ledger_remove(handle.job_id)?
+                let _ = send_lease_report_best_effort(
+                    hub_url,
+                    spoke_id,
+                    handle.job_id,
+                    handle.generation,
+                    .Completed,
+                    "dead",
+                )
+                return .CompletedSync
+            }
+        }
+    }
+
+    destroy_handle_logged(driver, handle)
+    let _ = acr_store.ledger_remove(handle.job_id)?
+    let _ = send_lease_report_best_effort(
+        hub_url,
+        spoke_id,
+        handle.job_id,
+        handle.generation,
+        .Completed,
+        "status_unavailable",
+    )
+    .CompletedSync
+}
+
+/// Idempotently executes `FencedTeardown` for `(job_id, generation)`: destroys sandbox,
+/// removes local ledger record, and reports `Reclaimed` to Hub.
+pub fn execute_spoke_fenced_teardown(
+    hub_url: str,
+    spoke_id: str,
+    driver: acr_sandbox.UnifiedDriver,
+    work_root: str,
+    mut active_handles: Vec<acr_sandbox.SandboxHandle>,
+    job_id: str,
+    generation: u64,
+) -> bool
+    needs { http.Client, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { sql.Error } {
+    let found_handle: Option<acr_sandbox.SandboxHandle> = .None
+    for i in 0..active_handles.len() {
+        if active_handles[i].job_id == job_id {
+            found_handle = .Some(active_handles[i].clone())
+            break
+        }
+    }
+    active_handles.retain({ h => h.job_id != job_id })
+
+    if found_handle is .Some(h) {
+        destroy_handle_logged(driver, h)
+    } else {
+        let caps = driver.capabilities()
+        let inst_res = try acr_sandbox.build_instance_id(caps.id, job_id, generation)
+        if inst_res is .Ok(inst_id) {
+            let synth = acr_sandbox.SandboxHandle {
+                job_id: job_id.clone(),
+                generation,
+                driver_id: caps.id,
+                instance_id: inst_id.clone(),
+                socket_path: "",
+                ephemeral_disk_path: std.path.join(work_root, inst_id),
+            }
+            destroy_handle_logged(driver, synth)
+        }
+    }
+
+    let _ = acr_store.ledger_remove(job_id)?
+    send_lease_report_best_effort(
+        hub_url,
+        spoke_id,
+        job_id,
+        generation,
+        .Reclaimed,
+        "fenced teardown complete",
+    )
+}
+
+priv fn poll_async_handles(
+    hub_url: str,
+    spoke_id: str,
+    driver: acr_sandbox.UnifiedDriver,
+    mut active_handles: Vec<acr_sandbox.SandboxHandle>,
+) -> (u64, bool)
+    needs { http.Client, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { sql.Error } {
+    if active_handles.is_empty() {
+        return (0u64, false)
+    }
+    let keep: Vec<acr_sandbox.SandboxHandle> = []
+    let finished: u64 = 0
+    let acked = false
+    let old = std.mem.replace(mut active_handles, [])
+    for h in old {
+        let st_res = try driver.status(h)
+        match st_res {
+            .Ok(.Starting) | .Ok(.Running) => {
+                keep.push(h.clone())
+            }
+            .Ok(.Exited { code }) => {
+                destroy_handle_logged(driver, h)
+                let _ = acr_store.ledger_remove(h.job_id)?
+                if send_lease_report_best_effort(
+                    hub_url,
+                    spoke_id,
+                    h.job_id,
+                    h.generation,
+                    .Completed,
+                    "exit_code=$code",
+                ) {
+                    acked = true
+                }
+                finished += 1
+            }
+            .Ok(.Dead) | .Err(_) => {
+                destroy_handle_logged(driver, h)
+                let _ = acr_store.ledger_remove(h.job_id)?
+                if send_lease_report_best_effort(
+                    hub_url,
+                    spoke_id,
+                    h.job_id,
+                    h.generation,
+                    .Completed,
+                    "dead",
+                ) {
+                    acked = true
+                }
+                finished += 1
+            }
+        }
+    }
+    active_handles = move keep
+    (finished, acked)
+}
+
+// ============================================================================
+// `acr spoke` Live Entry Point
+// ============================================================================
+
+/// Entry point for `acr spoke ...` (`args` excludes the leading `"spoke"` token).
+pub fn run_spoke(args: [str]) -> u8
+    needs {
+        http.Client,
+        crypto.Crypto,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Random,
+        std.sys.Stdio,
+    }
+    fails { std.sys.IoError, sql.Error } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out(spoke_usage_text())?
+        return 0
+    }
+
+    let has_explicit_config = find_flag_value(args, "--config").is_some()
+    let cfg = if find_flag_value(args, "--config") is .Some(path) {
+        acr_config.load_file(path) catch {
+            acr_config.ConfigError { message } => {
+                std.sys.Stdio.eprintln("config error: $message")
+                return 2
+            }
+        }
+    } else {
+        let base = acr_config.AcrConfig.default_solo()
+        base.mode = .Spoke
+        base
+    }
+
+    if find_flag_value(args, "--hub") is .Some(h) {
+        if !h.trim().is_empty() {
+            cfg.hub_url = h.trim()
+        }
+    }
+    if find_flag_value(args, "--node-id") is .Some(nid) {
+        if !nid.trim().is_empty() {
+            cfg.node_id = nid.trim()
+        }
+    }
+    let has_explicit_cluster = find_flag_value(args, "--cluster").is_some()
+    if find_flag_value(args, "--cluster") is .Some(cid) {
+        if !cid.trim().is_empty() {
+            cfg.cluster_id = cid.trim()
+        }
+    }
+    if find_flag_value(args, "--driver") is .Some(drv_ov) {
+        if !drv_ov.trim().is_empty() {
+            cfg.sandbox.driver = drv_ov.trim()
+        }
+    }
+
+    cfg.validate() catch {
+        acr_config.ConfigError { message } => {
+            std.sys.Stdio.eprintln("config validation error: $message")
+            return 2
+        }
+    }
+
+    let strict_vm_override: Option<bool> = if find_flag_value(args, "--strict-vm") is .Some(raw_sv) {
+        let .Some(parsed) = parse_bool_str(raw_sv) else {
+            std.sys.Stdio.eprintln("invalid --strict-vm '$raw_sv' (expected true|false)")
+            return 2
+        }
+        .Some(parsed)
+    } else {
+        .None
+    }
+
+    let work_root = match find_flag_value(args, "--work-root") {
+        .Some(w) => w.trim()
+        .None => "/tmp/acr-spoke-${cfg.node_id}"
+    }
+    let runner_cmd = match find_flag_value(args, "--runner-cmd") {
+        .Some(c) => c.clone()
+        .None => "sh"
+    }
+    let ledger_db = match find_flag_value(args, "--ledger-db") {
+        .Some(db) => db.trim()
+        .None => std.path.join(work_root, "spoke-ledger.db")
+    }
+    let default_poll_ms = cfg.fencing.heartbeat_interval_secs * 1000u64
+    let poll_ms = match parse_u64_flag(args, "--poll-ms", default_poll_ms) {
+        .Ok(ms) => if ms == 0 { 100u64 } else { ms }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let once = has_flag(args, "--once")
+    let once_idle = has_flag(args, "--once-idle")
+
+    let probe = acr_sandbox.probe_local_host()
+    let (driver_id, driver, strict_vm) = match build_spoke_driver(
+        cfg.sandbox.driver,
+        cfg,
+        probe,
+        work_root,
+        runner_cmd,
+        strict_vm_override,
+    ) {
+        .Ok(t) => move t
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+
+    if has_flag(args, "--dry-run") {
+        std.sys.Stdio.write_out(
+            "acr spoke initialized (cluster=${cfg.cluster_id}, node=${cfg.node_id}, driver=$driver_id, strict_vm=$strict_vm, hub=${cfg.hub_url})\n",
+        )?
+        std.sys.Stdio.write_out(
+            "dry-run complete: config valid, fencing=${cfg.fencing.heartbeat_interval_secs}s/${cfg.fencing.hub_disconnect_timeout_secs}s/${cfg.fencing.spoke_self_fence_timeout_secs}s/${cfg.fencing.hub_force_reclaim_timeout_secs}s\n",
+        )?
+        return 0
+    }
+
+    let raw_jt_arg = match find_flag_value(args, "--join-token") {
+        .Some(v) => v
+        .None => match std.sys.Env.var("ACR_JOIN_TOKEN") {
+            .Some(ev) => ev
+            .None => {
+                std.sys.Stdio.eprintln(
+                    "acr spoke requires --join-token <json_or_path> (issue via 'acr pki issue-join-token')",
+                )
+                return 2
+            }
+        }
+    }
+    let join_token_json = match read_json_or_file(raw_jt_arg) {
+        .Ok(j) => move j
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+
+    // If neither --config nor --cluster was passed, adopt cluster_id from the join token claims
+    if !has_explicit_config && !has_explicit_cluster {
+        let jt_res = try std.json.decode<acr_crypto.SignedJoinToken>(join_token_json)
+        if jt_res is .Ok(jt) {
+            if !jt.claims.cluster_id.trim().is_empty() {
+                cfg.cluster_id = jt.claims.cluster_id.trim()
+            }
+        }
+    }
+
+    std.sys.Fs.make_dir_all(work_root) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to create spoke work_root '$work_root'")
+            return 1
+        }
+    }
+    ensure_parent_dir(ledger_db)
+
+    let spoke_key_path = std.path.join(work_root, "spoke.key")
+    let spoke_key = match load_or_create_signing_key(spoke_key_path, 100u32) {
+        .Ok(k) => move k
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+
+    let labels = match find_flag_value(args, "--labels") {
+        .Some(csv) => parse_csv_list(csv)
+        .None => default_spoke_labels(probe)
+    }
+
+    let max_darwin_vms = if probe.host_os == .Darwin {
+        driver.capabilities().max_darwin_vms
+    } else {
+        0u64
+    }
+
+    let hub_url = cfg.hub_url.clone()
+    let node_id = cfg.node_id.clone()
+    let cluster_id = cfg.cluster_id.clone()
+
+    provide { sql.sqlite.Open(ledger_db, sql.sqlite.OpenOptions {}) } {
+        acr_store.init_schema()?
+        let _ = sweep_spoke_ledger(driver)?
+
+        let enroll_req = acr_net.EnrollRequest {
+            cluster_id,
+            spoke_id: node_id.clone(),
+            host_os: acr_net.format_os_family(probe.host_os),
+            arch: acr_net.format_cpu_arch(probe.arch),
+            driver_id: driver_id.clone(),
+            supports_strict_vm: strict_vm,
+            labels,
+            total_cpu_milli: 16_000,
+            total_mem_mb: 32_768,
+            total_disk_mb: 200_000,
+            max_darwin_vms,
+            pubkey_hex: spoke_key.pubkey_hex.clone(),
+            pubkey_fp_hex: spoke_key.pubkey_fp_hex.clone(),
+            join_token_json,
+        }
+
+        let enroll_res = try acr_net.client_enroll(hub_url, enroll_req)
+        let enroll_resp = match move enroll_res {
+            .Ok(r) => move r
+            .Err(err) => {
+                std.sys.Stdio.eprintln("acr spoke enroll failed (HTTP ${err.status}): ${err.message}")
+                return 1
+            }
+        }
+
+        let spoke_ring = acr_crypto.KeyRing.new(enroll_resp.hub_verifying_key)
+        let self_fence_secs = if enroll_resp.spoke_self_fence_timeout_secs > 0 {
+            enroll_resp.spoke_self_fence_timeout_secs
+        } else {
+            cfg.fencing.spoke_self_fence_timeout_secs
+        }
+
+        std.sys.Stdio.write_out(
+            "acr spoke enrolled (node=$node_id, driver=$driver_id, strict_vm=$strict_vm, hub=$hub_url)\n",
+        )?
+
+        let last_hub_ack_mono_s = mono_clock_secs()
+        let active_handles: Vec<acr_sandbox.SandboxHandle> = []
+        let completed_jobs: u64 = 0
+        let failed_hb_streak: u64 = 0
+
+        while !std.tasks.scope_cancelled() {
+            let mono_now = mono_clock_secs()
+            if mono_now >= last_hub_ack_mono_s
+                && (mono_now - last_hub_ack_mono_s) >= self_fence_secs
+            {
+                if !active_handles.is_empty() {
+                    std.sys.Stdio.eprintln(
+                        "acr spoke autonomous self-fence triggered after ${mono_now - last_hub_ack_mono_s}s without Hub ACK",
+                    )
+                }
+                self_fence_active_sandboxes(driver, mut active_handles)
+            }
+
+            let (async_done, async_acked) = poll_async_handles(
+                hub_url,
+                node_id,
+                driver,
+                mut active_handles,
+            )?
+            if async_acked {
+                last_hub_ack_mono_s = mono_clock_secs()
+            }
+            completed_jobs += async_done
+            if once && completed_jobs >= 1 {
+                break
+            }
+
+            let active_job_ids: Vec<str> = []
+            for h in active_handles.view_of() {
+                active_job_ids.push(h.job_id.clone())
+            }
+
+            let hb_req = acr_net.HeartbeatRequest {
+                spoke_id: node_id.clone(),
+                active_job_ids,
+                now_s: wall_clock_secs(),
+            }
+
+            let hb_res = try acr_net.client_heartbeat(hub_url, hb_req)
+            match move hb_res {
+                .Ok(hb_resp) => {
+                    failed_hb_streak = 0
+                    last_hub_ack_mono_s = mono_clock_secs()
+                    let ref_now_s = if hb_resp.server_time_s > 0 {
+                        hb_resp.server_time_s
+                    } else {
+                        wall_clock_secs()
+                    }
+
+                    let had_work = false
+                    for cmd in hb_resp.commands {
+                        match cmd.kind {
+                            .Noop => {}
+                            .DrainNotice => {}
+                            .FencedTeardown => {
+                                had_work = true
+                                if execute_spoke_fenced_teardown(
+                                    hub_url,
+                                    node_id,
+                                    driver,
+                                    work_root,
+                                    mut active_handles,
+                                    cmd.job_id,
+                                    cmd.generation,
+                                )? {
+                                    last_hub_ack_mono_s = mono_clock_secs()
+                                }
+                            }
+                            .LaunchLease => {
+                                had_work = true
+                                let outcome = execute_spoke_launch_lease(
+                                    hub_url,
+                                    node_id,
+                                    spoke_key.pubkey_fp_hex,
+                                    spoke_ring,
+                                    driver,
+                                    cfg.sandbox,
+                                    work_root,
+                                    cmd,
+                                    ref_now_s,
+                                )?
+                                match move outcome {
+                                    .CompletedSync => {
+                                        last_hub_ack_mono_s = mono_clock_secs()
+                                        completed_jobs += 1
+                                    }
+                                    .RunningAsync { handle } => {
+                                        last_hub_ack_mono_s = mono_clock_secs()
+                                        active_handles.push(move handle)
+                                    }
+                                    .BootFailed { .. } => {
+                                        last_hub_ack_mono_s = mono_clock_secs()
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if once && completed_jobs >= 1 {
+                        break
+                    }
+                    if once_idle && !had_work && active_handles.is_empty() {
+                        break
+                    }
+                }
+                .Err(err) => {
+                    failed_hb_streak += 1
+                    let mono_after = mono_clock_secs()
+                    if mono_after >= last_hub_ack_mono_s
+                        && (mono_after - last_hub_ack_mono_s) >= self_fence_secs
+                    {
+                        self_fence_active_sandboxes(driver, mut active_handles)
+                    }
+                    std.sys.Stdio.eprintln(
+                        "acr spoke heartbeat warning (attempt $failed_hb_streak): ${err.message}",
+                    )
+                    if once_idle && failed_hb_streak >= 3 {
+                        return 1
+                    }
+                }
+            }
+
+            std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+        }
+    }
+    0
+}

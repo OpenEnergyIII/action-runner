@@ -1,0 +1,20 @@
+/// Deterministic multi-actor whole-story cluster fault simulator (`tests/sim/`).
+/// `caps: []` guarantees zero ambient host side-effects outside explicit test layers.
+Package {
+    name: "acr_sim"
+    src: "."
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "acr_crypto", caps: [.Random] }
+        Dep { name: "acr_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "acr_config", caps: [.Env, .Fs] }
+        Dep { name: "acr_forge", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

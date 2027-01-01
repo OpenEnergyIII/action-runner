@@ -1,0 +1,104 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: acr-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acr-hub
+  namespace: acr-system
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: acr-hub
+  template:
+    metadata:
+      labels:
+        app: acr-hub
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+      containers:
+        - name: acr-hub
+          image: ghcr.io/your-org/action-runner:latest
+          args: ["hub", "--config", "/etc/acr/acr.toml"]
+          ports:
+            - containerPort: 8443
+              name: control
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "1000m"
+              memory: "256Mi"
+          env:
+            - name: ACR_GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: acr-forge-credentials
+                  key: github-token
+          volumeMounts:
+            - name: config
+              mountPath: /etc/acr
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/acr
+      volumes:
+        - name: config
+          configMap:
+            name: acr-hub-config
+        - name: state
+          persistentVolumeClaim:
+            claimName: acr-hub-state
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: acr-hub
+  namespace: acr-system
+spec:
+  selector:
+    app: acr-hub
+  ports:
+    - name: control
+      port: 8443
+      targetPort: 8443
+---
+# Strict NetworkPolicy blocking ephemeral CI job Pods from reaching RFC1918 LAN / metadata / sibling Pods
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: acr-job-egress-fence
+  namespace: acr-system
+spec:
+  podSelector:
+    matchLabels:
+      acr.io/role: ephemeral-job
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+        - protocol: UDP
+          port: 53

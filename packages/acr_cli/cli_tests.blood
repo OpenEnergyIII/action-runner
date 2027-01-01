@@ -1,0 +1,552 @@
+namespace acr_cli
+
+test "cli_util parses flags, equals-syntax, repeated flags, and positionals in any order" {
+    let args: Vec<str> = [
+        "--hub",
+        "http://127.0.0.1:9000",
+        "spoke",
+        "evict",
+        "spoke-01",
+        "--force",
+        "--json",
+        "--labels=linux,arm64",
+    ]
+    assert has_flag(args.view_of(), "--force")
+    assert has_flag(args.view_of(), "--json")
+    assert !has_flag(args.view_of(), "--dry-run")
+    assert find_flag_value(args.view_of(), "--hub") == .Some("http://127.0.0.1:9000")
+    assert find_flag_value(args.view_of(), "--labels") == .Some("linux,arm64")
+
+    let value_flags: Vec<str> = ["--hub", "--labels"]
+    let pos = positional_args(args.view_of(), value_flags.view_of())
+    assert pos == ["spoke", "evict", "spoke-01"]
+
+    let allow_args: Vec<str> = [
+        "--bridge",
+        "acrci0",
+        "--allow",
+        "10.0.0.2,10.0.0.3",
+        "--allow=10.0.0.4",
+    ]
+    let allows = find_all_flag_values(allow_args.view_of(), "--allow")
+    assert allows == ["10.0.0.2", "10.0.0.3", "10.0.0.4"]
+
+    assert parse_u64_flag(args.view_of(), "--poll-ms", 250u64) == .Ok(250u64)
+    assert parse_bool_str("true") == .Some(true)
+    assert parse_bool_str("FALSE") == .Some(false)
+    assert parse_bool_str("invalid") == .None
+}
+
+test "parse_hub_listen_addr and parse_scaleset_endpoint handle IPv4, IPv6, port 0, and custom URLs" {
+    provide { std.sys.Host } {
+        let r1 = parse_hub_listen_addr("127.0.0.1:0")
+        assert r1.is_ok()
+        let .Ok((h1, a1)) = move r1 else { return }
+        assert h1 == "127.0.0.1"
+        assert a1.port() == 0u16
+
+        let r2 = parse_hub_listen_addr("[::1]:8443")
+        assert r2.is_ok()
+        let .Ok((h2, a2)) = move r2 else { return }
+        assert h2 == "[::1]"
+        assert a2.port() == 8443u16
+
+        let r3 = parse_hub_listen_addr("localhost:0")
+        assert r3.is_ok()
+        assert parse_hub_listen_addr("missing-port").is_err()
+        assert parse_hub_listen_addr("127.0.0.1:99999").is_err()
+
+        let (base1, owner1, id1, name1) = parse_scaleset_endpoint(
+            "https://github.com/example-org",
+            "home-linux:17",
+        )
+        assert base1 == "https://api.github.com"
+        assert owner1 == "example-org"
+        assert id1 == 17u64
+        assert name1 == "home-linux"
+
+        let (base2, owner2, id2, name2) = parse_scaleset_endpoint(
+            "http://127.0.0.1:18080/orgs/test-org/actions/runner-scalesets/9",
+            "local-set",
+        )
+        assert base2 == "http://127.0.0.1:18080"
+        assert owner2 == "test-org"
+        assert id2 == 9u64
+        assert name2 == "local-set"
+    }
+}
+
+test "pki key seed persistence and AWS-LC signed join-token verification" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("acr-cli-pki-")?
+        defer tmp.close_quiet()
+
+        let key_path = std.path.join(tmp.path(), "hub.key")
+        let k1_res = load_or_create_signing_key(key_path, 1u32)
+        assert k1_res.is_ok()
+        let .Ok(k1) = move k1_res else { return }
+
+        // Reloading existing seed file must preserve identical verifying key fingerprint
+        let k2_res = load_or_create_signing_key(key_path, 1u32)
+        assert k2_res.is_ok()
+        let .Ok(k2) = move k2_res else { return }
+        assert k1.pubkey_hex == k2.pubkey_hex
+        assert k1.pubkey_fp_hex == k2.pubkey_fp_hex
+
+        let vk = k1.verifying_key()
+        let signed_res = issue_signed_join_token(k1, "cluster-pki", "spoke-01", 10_000i64, 600u64)
+        assert signed_res.is_ok()
+        let .Ok(signed) = move signed_res else { return }
+        let tok_json = std.json.encode(signed)
+
+        assert verify_any_signed_token(vk, tok_json, 10_100i64)
+        // Expired token is rejected
+        assert !verify_any_signed_token(vk, tok_json, 10_700i64)
+        // Wrong verifying key is rejected
+        let other_key = acr_crypto.SigningKey.generate(1u32)?
+        assert !verify_any_signed_token(other_key.verifying_key(), tok_json, 10_100i64)
+    }
+}
+
+test "build_spoke_driver supports all 10 driver IDs and enforces strict-vm rules" {
+    let cfg = acr_config.AcrConfig.default_solo()
+    let linux_probe = acr_sandbox.HostProbe {
+        host_os: .Linux,
+        arch: .X86_64,
+        has_kvm: true,
+        has_apple_virtualization: false,
+        has_firecracker: true,
+        has_bloodvm: false,
+        has_cloud_hypervisor: false,
+        has_incus_socket: false,
+        has_systemd_nspawn: false,
+        has_docker: true,
+        has_podman: false,
+        has_openshell: false,
+    }
+
+    let all_ids: Vec<str> = [
+        "exec_sandbox",
+        "oci",
+        "incus",
+        "firecracker",
+        "bloodvm",
+        "darwin_vz",
+        "systemd_nspawn",
+        "openshell",
+        "plugin",
+        "auto",
+    ]
+    for id in all_ids {
+        let res = build_spoke_driver(id, cfg, linux_probe, "/tmp/acr-drv-test", "sh", .None)
+        assert res.is_ok()
+    }
+
+    // Default exec_sandbox has strict_vm == false; explicit --strict-vm true enables test override
+    let .Ok((_, drv_default, sv_default)) = build_spoke_driver(
+        "exec_sandbox",
+        cfg,
+        linux_probe,
+        "/tmp/acr-drv-test",
+        "sh",
+        .None,
+    ) else { return }
+    assert !sv_default
+    assert !drv_default.capabilities().untrusted_fork_safe
+
+    let .Ok((_, drv_strict, sv_strict)) = build_spoke_driver(
+        "exec_sandbox",
+        cfg,
+        linux_probe,
+        "/tmp/acr-drv-test",
+        "sh",
+        .Some(true),
+    ) else { return }
+    assert sv_strict
+    assert drv_strict.capabilities().untrusted_fork_safe
+
+    assert build_spoke_driver("nonexistent_driver", cfg, linux_probe, "/tmp/w", "sh", .None).is_err()
+}
+
+test "spoke boot crash-ledger sweep and LaunchLease cryptographic + strict-VM defense-in-depth" {
+    provide {
+        std.sys.Host,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("acr-cli-spoke-unit-")?
+        defer tmp.close_quiet()
+
+        let work_root = std.path.join(tmp.path(), "work")
+        let ledger_db = std.path.join(tmp.path(), "ledger.db")
+        let marker_file = std.path.join(tmp.path(), "marker.txt")
+        std.sys.Fs.make_dir_all(work_root)?
+
+        // Create a leftover orphan sandbox directory and ledger entry before Spoke boot
+        let orphan_dir = std.path.join(work_root, "orphan-job-g1")
+        std.sys.Fs.make_dir_all(orphan_dir)?
+        std.sys.write_text(std.path.join(orphan_dir, "leftover.txt"), "stale")?
+
+        let cfg = acr_config.AcrConfig.default_solo()
+        let runner_script = "printf '%s:' \"$$ACR_JOB_ID\" > '$marker_file' && cat \"$$ACR_JIT_FILE\" >> '$marker_file'"
+        let drv = acr_sandbox.UnifiedDriver.Exec {
+            driver: acr_sandbox.ExecSandboxDriver {
+                work_root: work_root.clone(),
+                runner_command: runner_script,
+                runner_args: [],
+                allow_strict_vm_for_testing: false,
+            },
+        }
+
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/spoke/report",
+            200,
+            acr_net.SimpleResponse { ok: true, message: "accepted" },
+        )
+
+        provide { sql.sqlite.Open(ledger_db, sql.sqlite.OpenOptions {}) } {
+            acr_store.init_schema()?
+            let _ = acr_store.ledger_record_boot(acr_store.LedgerEntry {
+                job_id: "orphan-job",
+                generation: 1,
+                driver_id: "exec",
+                instance_id: "orphan-job-g1",
+                socket_path: "",
+                ephemeral_disk_path: orphan_dir.clone(),
+            })?
+
+            // 1. Boot sweep must destroy orphan directory and clear ledger
+            let swept = sweep_spoke_ledger(drv)?
+            assert swept == 1u64
+            assert !(std.sys.Fs.exists(orphan_dir) catch { std.sys.IoError { .. } => false })
+            assert acr_store.ledger_list()?.is_empty()
+
+            let hub_key = acr_crypto.SigningKey.generate(1u32)?
+            let wrong_key = acr_crypto.SigningKey.generate(1u32)?
+            let spoke_key = acr_crypto.SigningKey.generate(10u32)?
+            let spoke_ring = acr_crypto.KeyRing.new(hub_key.verifying_key())
+
+            // 2. Lease signed by wrong Hub key -> BootFailed & NEVER boots runner_script!
+            let bad_claims = acr_crypto.LeaseTokenClaimsV1 {
+                version: acr_crypto.TOKEN_VERSION_V1,
+                jti: "jti-bad",
+                hub_key_id: 1u32,
+                job_id: "job-bad-sig",
+                spoke_id: "spoke-unit-1",
+                generation: 1u64,
+                bound_spoke_pubkey_fp: spoke_key.pubkey_fp_hex.clone(),
+                repo_scope: "org/repo",
+                is_untrusted_fork: false,
+                strict_vm_isolation: false,
+                cache_read_namespaces: ["protected/org/repo/main"],
+                cache_write_namespace: "protected/org/repo/main",
+                issued_at_s: 5000i64,
+                expires_at_s: 8600i64,
+            }
+            let bad_signed = acr_crypto.sign_lease_token(wrong_key, bad_claims)?
+            let bad_cmd = acr_net.HubCommand {
+                kind: .LaunchLease,
+                job_id: "job-bad-sig",
+                generation: 1u64,
+                strict_vm: false,
+                image_ref: "acr-linux:default",
+                jit_config: "SECRET_SHOULD_NOT_RUN",
+                signed_lease_json: std.json.encode(bad_signed),
+                cache_url: "",
+            }
+            let out_bad = execute_spoke_launch_lease(
+                "https://hub.example.invalid",
+                "spoke-unit-1",
+                spoke_key.pubkey_fp_hex,
+                spoke_ring,
+                drv,
+                cfg.sandbox,
+                work_root,
+                bad_cmd,
+                5010u64,
+            )?
+            assert out_bad is .BootFailed { .. }
+            assert !(std.sys.Fs.exists(marker_file) catch { std.sys.IoError { .. } => false })
+
+            // 3. Valid signature, but untrusted fork strict_vm=true on non-VM driver -> BootFailed & NEVER boots!
+            let fork_claims = acr_crypto.LeaseTokenClaimsV1 {
+                version: acr_crypto.TOKEN_VERSION_V1,
+                jti: "jti-fork",
+                hub_key_id: 1u32,
+                job_id: "job-fork-refused",
+                spoke_id: "spoke-unit-1",
+                generation: 2u64,
+                bound_spoke_pubkey_fp: spoke_key.pubkey_fp_hex.clone(),
+                repo_scope: "org/repo",
+                is_untrusted_fork: true,
+                strict_vm_isolation: true,
+                cache_read_namespaces: ["isolated/org/repo/fork/pr-9"],
+                cache_write_namespace: "isolated/org/repo/fork/pr-9",
+                issued_at_s: 5000i64,
+                expires_at_s: 8600i64,
+            }
+            let fork_signed = acr_crypto.sign_lease_token(hub_key, fork_claims)?
+            let fork_cmd = acr_net.HubCommand {
+                kind: .LaunchLease,
+                job_id: "job-fork-refused",
+                generation: 2u64,
+                strict_vm: true,
+                image_ref: "acr-linux:default",
+                jit_config: "FORK_SECRET_REFUSED",
+                signed_lease_json: std.json.encode(fork_signed),
+                cache_url: "",
+            }
+            let out_fork = execute_spoke_launch_lease(
+                "https://hub.example.invalid",
+                "spoke-unit-1",
+                spoke_key.pubkey_fp_hex,
+                spoke_ring,
+                drv,
+                cfg.sandbox,
+                work_root,
+                fork_cmd,
+                5010u64,
+            )?
+            assert out_fork is .BootFailed { .. }
+            assert !(std.sys.Fs.exists(marker_file) catch { std.sys.IoError { .. } => false })
+
+            // 4. Valid trusted lease -> executes sandbox, injects JIT secret, cleans work_dir & ledger!
+            let ok_claims = acr_crypto.LeaseTokenClaimsV1 {
+                version: acr_crypto.TOKEN_VERSION_V1,
+                jti: "jti-ok",
+                hub_key_id: 1u32,
+                job_id: "job-good-1",
+                spoke_id: "spoke-unit-1",
+                generation: 3u64,
+                bound_spoke_pubkey_fp: spoke_key.pubkey_fp_hex.clone(),
+                repo_scope: "org/repo",
+                is_untrusted_fork: false,
+                strict_vm_isolation: false,
+                cache_read_namespaces: ["protected/org/repo/main"],
+                cache_write_namespace: "protected/org/repo/main",
+                issued_at_s: 5000i64,
+                expires_at_s: 8600i64,
+            }
+            let ok_signed = acr_crypto.sign_lease_token(hub_key, ok_claims)?
+            let ok_cmd = acr_net.HubCommand {
+                kind: .LaunchLease,
+                job_id: "job-good-1",
+                generation: 3u64,
+                strict_vm: false,
+                image_ref: "acr-linux:default",
+                jit_config: "JIT_TOKEN_GOOD_1",
+                signed_lease_json: std.json.encode(ok_signed),
+                cache_url: "",
+            }
+            let out_ok = execute_spoke_launch_lease(
+                "https://hub.example.invalid",
+                "spoke-unit-1",
+                spoke_key.pubkey_fp_hex,
+                spoke_ring,
+                drv,
+                cfg.sandbox,
+                work_root,
+                ok_cmd,
+                5010u64,
+            )?
+            assert out_ok == .CompletedSync
+            assert std.sys.Fs.read_text(marker_file)? == "job-good-1:JIT_TOKEN_GOOD_1"
+            assert acr_store.ledger_list()?.is_empty()
+        }
+    }
+}
+
+test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke exec_sandbox + Ctl lifecycle" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.Client.Reactor(
+            http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true),
+        ),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("acr-cli-e2e-")?
+        defer tmp.close_quiet()
+
+        let pki_dir = std.path.join(tmp.path(), "pki")
+        let hub_db = std.path.join(tmp.path(), "hub.db")
+        let spoke_work = std.path.join(tmp.path(), "spoke-work")
+        let spoke_ledger = std.path.join(tmp.path(), "spoke-ledger.db")
+        let job_marker = std.path.join(tmp.path(), "job-ran.txt")
+
+        // 1. Initialize PKI & mint signed join token via real CLI commands
+        assert run_pki(["init", "--out-dir", pki_dir.clone()])? == 0u8
+        let hub_key_path = std.path.join(pki_dir, "hub.key")
+        let hub_pub_path = std.path.join(pki_dir, "hub.pub.json")
+
+        let hub_key = match load_signing_key_file(hub_key_path, 1u32) {
+            .Ok(k) => move k
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let now_s = wall_clock_secs().to_i64()
+        let jt_res = issue_signed_join_token(hub_key, "e2e-cluster", "spoke-e2e-1", now_s, 600u64)
+        assert jt_res.is_ok()
+        let .Ok(signed_jt) = move jt_res else { return }
+        let jt_path = std.path.join(tmp.path(), "spoke.jt.json")
+        std.sys.write_text(jt_path, std.json.encode(signed_jt))?
+        assert run_pki(["verify-token", "--pub", hub_pub_path, "--token", jt_path.clone()])? == 0u8
+
+        // 2. Bind ephemeral loopback port 127.0.0.1:0 and serve live Hub in background task
+        let .Ok((_, listen_addr)) = parse_hub_listen_addr("127.0.0.1:0") else {
+            assert false
+            return
+        }
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hub_url = "http://127.0.0.1:$port"
+
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        provide { sql.sqlite.Open(hub_db, sql.sqlite.OpenOptions {}) } {
+            acr_store.init_schema()?
+            let recovered = acr_store.load_recovery_state()?
+            assert recovered.check_invariants().is_empty()
+
+            let hub_key_live = match load_signing_key_file(hub_key_path, 1u32) {
+                .Ok(k) => move k
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let rt = acr_net.HubRuntimeState.from_recovered(
+                "e2e-cluster",
+                move recovered,
+                move hub_key_live,
+                acr_net.HubRuntimeOptions { allow_local_enqueue: true },
+            )
+            let shared = std.sync.Shared.new_mutex<acr_net.HubHttpHandler>(
+                acr_net.HubHttpHandler.new(move rt),
+            )
+            defer std.sync.Shared.release_mutex(move shared)
+
+            scope {
+                let hub_task = fork {
+                    let served_opt: Option<()> = try acr_net.serve_hub_on(
+                        listener,
+                        shared,
+                        http.Config { max_body: acr_net.HUB_MAX_BODY_BYTES },
+                        64u64,
+                        25u64,
+                        { _now_ms =>
+                            let should_stop = std.sync.Shared.with(
+                                stop_flag,
+                                { a => a.load(.Acquire) },
+                            )
+                            if should_stop {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        },
+                    )
+                    assert served_opt.is_some()
+                }
+                defer {
+                    std.sync.Shared.with(stop_flag, { a => a.store(true, .Release) })
+                    hub_task.join_ok()
+                }
+
+                // 3. Verify Hub healthz and enqueue a job via `run_ctl`
+                assert acr_net.client_healthz(hub_url)?
+                assert run_ctl([
+                    "--hub",
+                    hub_url.clone(),
+                    "enqueue",
+                    "--job-id",
+                    "job-live-1",
+                    "--repo",
+                    "example/project",
+                    "--jit",
+                    "LIVE_JIT_SECRET_42",
+                ])? == 0u8
+
+                // 4. Run live `run_spoke --once` with `exec_sandbox`
+                let runner_cmd = "printf '%s=' \"$$ACR_JOB_ID\" > '$job_marker' && cat \"$$ACR_JIT_FILE\" >> '$job_marker'"
+                let spoke_rc = run_spoke([
+                    "--hub",
+                    hub_url.clone(),
+                    "--node-id",
+                    "spoke-e2e-1",
+                    "--cluster",
+                    "e2e-cluster",
+                    "--driver",
+                    "exec_sandbox",
+                    "--work-root",
+                    spoke_work,
+                    "--ledger-db",
+                    spoke_ledger,
+                    "--runner-cmd",
+                    runner_cmd,
+                    "--join-token",
+                    jt_path,
+                    "--poll-ms",
+                    "20",
+                    "--once",
+                ])?
+                assert spoke_rc == 0u8
+
+                // 5. Verify runner executed with injected JIT secret and status shows 1 completed job
+                assert std.sys.Fs.read_text(job_marker)? == "job-live-1=LIVE_JIT_SECRET_42"
+                let st = acr_net.client_ctl_status(hub_url)?
+                assert st.spokes_total == 1u64
+                assert st.spokes_online == 1u64
+                assert st.jobs_done == 1u64
+                assert st.leases_active == 0u64
+
+                // 6. Exercise ctl drain -> undrain -> job cancel -> spoke evict
+                assert run_ctl(["--hub", hub_url.clone(), "spoke", "drain", "spoke-e2e-1"])? == 0u8
+                assert acr_net.client_ctl_status(hub_url)?.spokes[0].draining
+                assert run_ctl(["--hub", hub_url.clone(), "spoke", "undrain", "spoke-e2e-1"])? == 0u8
+                assert !acr_net.client_ctl_status(hub_url)?.spokes[0].draining
+
+                assert run_ctl([
+                    "--hub",
+                    hub_url.clone(),
+                    "enqueue",
+                    "--job-id",
+                    "job-cancel-me",
+                    "--repo",
+                    "example/project",
+                ])? == 0u8
+                assert run_ctl(["--hub", hub_url.clone(), "job", "cancel", "job-cancel-me"])? == 0u8
+
+                assert run_ctl([
+                    "--hub",
+                    hub_url.clone(),
+                    "spoke",
+                    "evict",
+                    "spoke-e2e-1",
+                    "--force",
+                ])? == 0u8
+                assert acr_net.client_ctl_status(hub_url)?.spokes_total == 0u64
+            }
+        }
+
+        // 7. Re-open persisted Hub SQLite DB and verify crash recovery invariants
+        provide { sql.sqlite.Open(hub_db, sql.sqlite.OpenOptions {}) } {
+            let recovered_after = acr_store.load_recovery_state()?
+            assert recovered_after.check_invariants().is_empty()
+            assert recovered_after.jobs.len() == 2u64
+            assert acr_store.count_events()? >= 5i64
+        }
+    }
+}

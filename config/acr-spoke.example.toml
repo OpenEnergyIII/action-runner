@@ -1,0 +1,31 @@
+# Outbound-only Spoke Worker config (Linux home server or Mac mini — zero inbound ports needed)
+[node]
+mode = "spoke"
+cluster_id = "home-cluster-01"
+node_id = "worker-linux-01"
+
+[network]
+# Matches Hub connectivity: "lan" | "tailscale" | "cloudflare_one"
+preset = "lan"
+# LAN:            https://192.168.1.50:8443
+# Tailscale:      https://acr-hub.your-tailnet.ts.net:8443
+# Cloudflare One: https://acr-hub.internal:8443 (WARP Private DNS) or https://acr-hub-tunnel.example.com
+hub_url = "https://192.168.1.50:8443"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 30
+hub_force_reclaim_timeout_secs = 45
+auto_force_reclaim_dead_spokes = true
+
+[sandbox]
+# Linux: "firecracker" | "bloodvm" | "incus" | "systemd_nspawn" | "oci" | "openshell" | "cloud_hypervisor" | "plugin"
+# macOS: "darwin_vz" | "oci" | "bloodvm" | "openshell"
+driver = "auto"
+vmm_binary = "firecracker"
+oci_binary = "docker"
+incus_socket = "/var/lib/incus/unix.socket"
+deny_rfc1918_egress = true
+# Optional: allowlist a LAN build cache or private OCI registry proxy (never your full LAN)
+egress_allow_endpoints = []

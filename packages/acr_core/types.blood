@@ -1,0 +1,201 @@
+namespace acr_core
+
+/// Hard Apple macOS Virtualization SLA cap per physical Apple Silicon host.
+pub const APPLE_MAX_DARWIN_VMS: u64 = 2
+
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum OsFamily {
+    Linux,
+    Darwin,
+}
+
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum CpuArch {
+    X86_64,
+    Aarch64,
+    Any,
+}
+
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub struct Resources {
+    pub cpu_milli: u64,
+    pub mem_mb: u64,
+    pub disk_mb: u64,
+}
+
+pub fn Resources.zero() -> Resources {
+    Resources { cpu_milli: 0, mem_mb: 0, disk_mb: 0 }
+}
+
+pub fn Resources.fits(avail: Resources, req: Resources) -> bool {
+    avail.cpu_milli >= req.cpu_milli
+        && avail.mem_mb >= req.mem_mb
+        && avail.disk_mb >= req.disk_mb
+}
+
+pub fn Resources.sub(a: Resources, b: Resources) -> Resources {
+    Resources {
+        cpu_milli: a.cpu_milli - b.cpu_milli,
+        mem_mb: a.mem_mb - b.mem_mb,
+        disk_mb: a.disk_mb - b.disk_mb,
+    }
+}
+
+pub fn Resources.add(a: Resources, b: Resources) -> Resources {
+    Resources {
+        cpu_milli: a.cpu_milli + b.cpu_milli,
+        mem_mb: a.mem_mb + b.mem_mb,
+        disk_mb: a.disk_mb + b.disk_mb,
+    }
+}
+
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum JobStatus {
+    Queued,
+    Leased,
+    Running,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+@derive(Eq, Hash, Show, Copy, std.Json)
+pub enum LeasePhase {
+    Minting,
+    PendingAck,
+    Active,
+    Reclaiming,
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct CachePolicy {
+    pub read_namespaces: Vec<str>,
+    pub write_namespace: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpokeRecord {
+    pub spoke_id: str,
+    pub host_os: OsFamily,
+    pub arch: CpuArch,
+    pub driver_id: str,
+    pub supports_strict_vm: bool,
+    pub labels: Vec<str>,
+    pub total: Resources,
+    pub free: Resources,
+    pub max_darwin_vms: u64,
+    pub online: bool,
+    pub draining: bool,
+    pub fenced: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JobRecord {
+    pub job_id: str,
+    pub forge_id: str,
+    pub repo_full_name: str,
+    pub required_os: OsFamily,
+    pub required_arch: CpuArch,
+    pub required_labels: Vec<str>,
+    pub resources: Resources,
+    pub is_untrusted_fork: bool,
+    pub base_branch: str,
+    pub head_scope: str,
+    pub status: JobStatus,
+    pub retry_count: u64,
+    pub max_retries: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseRecord {
+    pub job_id: str,
+    pub spoke_id: str,
+    pub generation: u64,
+    pub guest_os: OsFamily,
+    pub phase: LeasePhase,
+    pub allocated: Resources,
+    pub strict_vm_isolation: bool,
+    pub cache_policy: CachePolicy,
+}
+
+@derive(Eq, Show)
+pub enum SchedulerEffect {
+    RequestForgeJit { job_id: str, spoke_id: str, generation: u64 },
+    DispatchLease { job_id: str, spoke_id: str, generation: u64, strict_vm: bool },
+    SendTeardown { job_id: str, spoke_id: str, generation: u64 },
+    RejectCapacityUpdate { spoke_id: str, reason: str },
+}
+
+@derive(Eq, Show)
+pub struct InvariantViolation {
+    pub name: str,
+    pub detail: str,
+}
+
+/// Pure OS compatibility rule:
+/// - Darwin jobs run ONLY on Darwin hosts (Apple Silicon).
+/// - Linux jobs run on Linux hosts OR surplus capacity on Apple Silicon Darwin hosts (VZLinuxBootLoader).
+pub fn os_compatible(req_os: OsFamily, host_os: OsFamily) -> bool {
+    match req_os {
+        .Darwin => host_os == .Darwin
+        .Linux => true
+    }
+}
+
+/// Pure CPU arch compatibility rule:
+/// - `Any` matches any host arch.
+/// - Darwin Apple Silicon hosts run `Aarch64` for both Darwin and Linux guests.
+pub fn arch_compatible(req_arch: CpuArch, host_arch: CpuArch) -> bool {
+    match req_arch {
+        .Any => true
+        .X86_64 => host_arch == .X86_64
+        .Aarch64 => host_arch == .Aarch64
+    }
+}
+
+/// Returns true if every label in `required` is present in `available`.
+pub fn labels_subset(required: [str], available: [str]) -> bool {
+    for r in required {
+        let found = for a in available {
+            if a == r {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Derives branch/fork-isolated cache access policy.
+/// Fixes the v1 prefix mismatch so PR builds both read & write `isolated/...` while
+/// never being granted write access to `protected/<repo>/<base_branch>`.
+pub fn derive_cache_policy(
+    repo_full_name: str,
+    base_branch: str,
+    head_scope: str,
+    is_untrusted_fork: bool,
+) -> CachePolicy {
+    let protected_ns = "protected/$repo_full_name/$base_branch"
+    if !is_untrusted_fork && head_scope == base_branch {
+        CachePolicy {
+            read_namespaces: [protected_ns.clone()],
+            write_namespace: protected_ns,
+        }
+    } else if is_untrusted_fork {
+        let fork_ns = "isolated/$repo_full_name/fork/$head_scope"
+        CachePolicy {
+            read_namespaces: [fork_ns.clone(), protected_ns],
+            write_namespace: fork_ns,
+        }
+    } else {
+        let branch_ns = "isolated/$repo_full_name/$head_scope"
+        CachePolicy {
+            read_namespaces: [branch_ns.clone(), protected_ns],
+            write_namespace: branch_ns,
+        }
+    }
+}

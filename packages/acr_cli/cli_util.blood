@@ -1,0 +1,205 @@
+namespace acr_cli
+
+/// Returns `true` when `flag` appears as an exact argument in `args`.
+pub fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the value associated with `flag` (`--flag value` or `--flag=value`).
+/// When `flag` appears multiple times, the last occurrence wins.
+pub fn find_flag_value(args: [str], flag: str) -> Option<str> {
+    let eq_prefix = "$flag="
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == flag {
+            if i + 1 < args.len() {
+                found = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+        } else if a.starts_with(eq_prefix) {
+            found = .Some(a[eq_prefix.len()..a.len()].clone())
+        }
+        i += 1
+    }
+    found
+}
+
+/// Collects every value passed via `--flag <val>` or `--flag=<val>`, splitting comma-separated values.
+pub fn find_all_flag_values(args: [str], flag: str) -> Vec<str> {
+    let eq_prefix = "$flag="
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == flag {
+            if i + 1 < args.len() {
+                append_csv_items(mut out, args[i + 1])
+                i += 2
+                continue
+            }
+        } else if a.starts_with(eq_prefix) {
+            let raw = a[eq_prefix.len()..a.len()]
+            append_csv_items(mut out, raw)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn append_csv_items(mut out: Vec<str>, raw: str) {
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+}
+
+/// Splits a comma-separated string into trimmed non-empty items.
+pub fn parse_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    append_csv_items(mut out, raw)
+    out
+}
+
+priv fn is_value_flag(arg: str, value_flags: [str]) -> bool {
+    for vf in value_flags {
+        if arg == vf {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts positional arguments from `args`, skipping `--flag <val>` pairs (for flags listed in
+/// `value_flags`), `--flag=<val>` arguments, and boolean `--*` / `-*` switches.
+pub fn positional_args(args: [str], value_flags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            let j = i + 1
+            while j < args.len() {
+                out.push(args[j].clone())
+                j += 1
+            }
+            break
+        }
+        if is_value_flag(a, value_flags) {
+            i += 2
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1
+            continue
+        }
+        out.push(a.clone())
+        i += 1
+    }
+    out
+}
+
+/// Parses an optional integer CLI flag, returning `default_val` if omitted.
+pub fn parse_u64_flag(args: [str], flag: str, default_val: u64) -> Result<u64, str> {
+    let .Some(raw) = find_flag_value(args, flag) else {
+        return .Ok(default_val)
+    }
+    let trimmed = raw.trim()
+    let parsed = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .Err("invalid integer for $flag: '$trimmed'")
+        std.Overflow {} => return .Err("integer overflow for $flag: '$trimmed'")
+    }
+    .Ok(parsed)
+}
+
+/// Parses `"true"` / `"1"` / `"yes"` or `"false"` / `"0"` / `"no"` case-insensitively.
+pub fn parse_bool_str(raw: str) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "true" | "1" | "yes" => .Some(true)
+        "false" | "0" | "no" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Returns current UTC wall-clock time in seconds (falling back to monotonic seconds if wall <= 0).
+pub fn wall_clock_secs() -> u64 needs { std.sys.Clock } {
+    let wall_ns = std.sys.Clock.wall().ns
+    if wall_ns > 0 {
+        return (wall_ns / 1_000_000_000).to_u64()
+    }
+    std.sys.Clock.now() / 1_000_000_000
+}
+
+/// Returns monotonic clock time in seconds for fencing timeout measurement.
+pub fn mono_clock_secs() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000_000
+}
+
+/// Creates missing parent directories for `file_path` on a best-effort basis.
+pub fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } {
+    if file_path.is_empty() || file_path == ":memory:" {
+        return
+    }
+    let parent_res = try std.path.parent(file_path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            let _created = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+        }
+    }
+}
+
+/// Writes sensitive key or token material with `0600` owner-only permissions.
+pub fn write_file_0600(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dir(path)
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .Truncate, 0o600)?
+    let chmod_res = try std.sys.set_file_mode(fd, 0o600)
+    if chmod_res is .Err(io_err) {
+        match io_err.kind {
+            .Other { .. } => {}
+            _ => {
+                let _closed = (try std.sys.Fs.close(move fd)).is_ok()
+                fail io_err
+            }
+        }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    let close_res = try std.sys.Fs.close(move fd)
+    write_res?
+    close_res?
+}
+
+/// Resolves an argument that may be either an inline JSON object (`{...}`) or a filesystem path.
+pub fn read_json_or_file(arg: str) -> Result<str, str> needs { std.sys.Fs } {
+    let trimmed = arg.trim()
+    if trimmed.is_empty() {
+        return .Err("empty token/JSON argument")
+    }
+    if trimmed.starts_with("{") {
+        return .Ok(trimmed)
+    }
+    let content = std.sys.Fs.read_text(trimmed) catch {
+        std.sys.IoError { .. } => return .Err("failed to read file '$trimmed'")
+        std.Malformed { .. } => return .Err("file '$trimmed' is not valid UTF-8")
+    }
+    let clean = content.trim()
+    if clean.is_empty() {
+        return .Err("file '$trimmed' is empty")
+    }
+    .Ok(clean)
+}
+
+/// Formats `sql.Error` concisely for CLI error reporting.
+pub fn describe_sql_error(err: sql.Error) -> str {
+    std.text.show(err)
+}

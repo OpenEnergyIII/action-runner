@@ -1,0 +1,34 @@
+# Canonical Solo config: 1 Mac mini or 1 Linux home server (Hub + Spoke in one binary)
+[node]
+mode = "solo"
+cluster_id = "home-ci-solo"
+node_id = "local-01"
+
+[network]
+preset = "solo"
+hub_listen = "127.0.0.1:8443"
+hub_url = "https://127.0.0.1:8443"
+admin_socket = "/tmp/acr-hub.sock"
+
+[storage]
+db_path = "/tmp/acr-solo-state.db"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 30
+hub_force_reclaim_timeout_secs = 45
+auto_force_reclaim_dead_spokes = true
+
+[sandbox]
+# "auto" selects darwin_vz on Apple Silicon Mac mini and firecracker/incus/systemd_nspawn/oci on Linux
+driver = "auto"
+deny_rfc1918_egress = true
+egress_allow_endpoints = []
+
+[[forges]]
+id = "github-personal"
+type = "github_scale_set"
+url = "https://github.com/your-org"
+scale_set_name = "acr-local"
+credentials_secret_ref = "env:ACR_GITHUB_TOKEN"

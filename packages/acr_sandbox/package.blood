@@ -1,0 +1,10 @@
+/// Unified SandboxDriver abstraction for Linux home servers, Mac minis, Kubernetes, and plugins.
+Package {
+    name: "acr_sandbox"
+    src: "."
+    caps: [.Fs, .Net, .Process]
+    test_caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "acr_core" }
+    ]
+}

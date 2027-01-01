@@ -1,0 +1,20 @@
+[Unit]
+Description=Action-Runner (acr) {{ acr_mode | upper }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ acr_user | default('acr') }}
+Group={{ acr_group | default('acr') }}
+EnvironmentFile=-/etc/acr/acr.env
+ExecStart=/usr/local/bin/acr {{ acr_mode }} --config /etc/acr/acr.toml
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/acr /run/acr
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+{
+  "spoke_id": "worker-linux-01",
+  "generation": 1,
+  "free_cpu_milli": 4000,
+  "free_mem_mb": 8192,
+  "free_disk_mb": 50000,
+  "active_leases": [],
+  "timestamp_s": 1700000000
+}

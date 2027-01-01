@@ -1,0 +1,312 @@
+namespace acr_cli
+
+/// Default Hub base URL used by `acr ctl` when `--hub` and `ACR_HUB_URL` are omitted.
+pub const DEFAULT_CTL_HUB_URL: str = "http://127.0.0.1:8443"
+
+priv fn ctl_usage_text() -> str {
+    """
+USAGE:
+  acr ctl [--hub <url>] [--json] status
+  acr ctl [--hub <url>] [--json] spoke ls
+  acr ctl [--hub <url>] [--json] spoke drain <spoke_id>
+  acr ctl [--hub <url>] [--json] spoke undrain <spoke_id>
+  acr ctl [--hub <url>] [--json] spoke evict <spoke_id> [--force]
+  acr ctl [--hub <url>] [--json] job cancel <job_id>
+  acr ctl [--hub <url>] [--json] enqueue --job-id <id> --repo <org/repo> [--fork] [--os linux|darwin] [--arch x86_64|aarch64|any] [--labels a,b] [--jit <str>]
+"""
+}
+
+priv fn resolve_ctl_hub_url(args: [str]) -> str needs { std.sys.Env } {
+    if find_flag_value(args, "--hub") is .Some(u) {
+        let trimmed = u.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("ACR_HUB_URL") is .Some(env_u) {
+        let trimmed = env_u.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    DEFAULT_CTL_HUB_URL
+}
+
+priv fn report_ctl_net_error(err: acr_net.NetError) -> u8 needs { std.sys.Stdio } {
+    if err.status > 0 {
+        std.sys.Stdio.eprintln("acr ctl error (HTTP ${err.status}): ${err.message}")
+    } else {
+        std.sys.Stdio.eprintln("acr ctl error: ${err.message}")
+    }
+    1
+}
+
+priv fn write_simple_ctl_result(
+    resp: acr_net.SimpleResponse,
+    target_id: str,
+    as_json: bool,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
+    } else {
+        std.sys.Stdio.write_out("${resp.message} ($target_id)\n")?
+    }
+    if resp.ok { 0 } else { 1 }
+}
+
+priv fn run_ctl_status(hub_url: str, as_json: bool) -> u8
+    needs { http.Client, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let st = acr_net.client_ctl_status(hub_url) catch {
+        err => return report_ctl_net_error(err)
+    }
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(st)}\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("cluster: ${st.cluster_id} (next_generation=${st.next_generation})\n")?
+    std.sys.Stdio.write_out("spokes : ${st.spokes_online}/${st.spokes_total} online\n")?
+    std.sys.Stdio.write_out(
+        "jobs   : queued=${st.jobs_queued} running=${st.jobs_running} done=${st.jobs_done}\n",
+    )?
+    std.sys.Stdio.write_out(
+        "leases : active=${st.leases_active} reclaiming=${st.leases_reclaiming}\n",
+    )?
+    0
+}
+
+priv fn run_ctl_spoke_ls(hub_url: str, as_json: bool) -> u8
+    needs { http.Client, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let st = acr_net.client_ctl_status(hub_url) catch {
+        err => return report_ctl_net_error(err)
+    }
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(st.spokes)}\n")?
+        return 0
+    }
+    if st.spokes.is_empty() {
+        std.sys.Stdio.write_out("no spokes enrolled\n")?
+        return 0
+    }
+    for i in 0..st.spokes.len() {
+        let s = st.spokes[i]
+        let os_s = acr_net.format_os_family(s.host_os)
+        let arch_s = acr_net.format_cpu_arch(s.arch)
+        std.sys.Stdio.write_out(
+            "${s.spoke_id}\tos=$os_s\tarch=$arch_s\tdriver=${s.driver_id}\tstrict_vm=${s.supports_strict_vm}\tonline=${s.online}\tdraining=${s.draining}\tfenced=${s.fenced}\n",
+        )?
+    }
+    0
+}
+
+priv fn run_ctl_enqueue(hub_url: str, args: [str], as_json: bool) -> u8
+    needs { http.Client, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Some(job_id_raw) = find_flag_value(args, "--job-id") else {
+        std.sys.Stdio.eprintln("acr ctl enqueue requires --job-id <id>")
+        return 2
+    }
+    let job_id = job_id_raw.trim()
+    if job_id.is_empty() {
+        std.sys.Stdio.eprintln("--job-id must not be empty")
+        return 2
+    }
+    let .Some(repo_raw) = find_flag_value(args, "--repo") else {
+        std.sys.Stdio.eprintln("acr ctl enqueue requires --repo <org/repo>")
+        return 2
+    }
+    let repo = repo_raw.trim()
+    if repo.is_empty() {
+        std.sys.Stdio.eprintln("--repo must not be empty")
+        return 2
+    }
+
+    let req_os = match find_flag_value(args, "--os") {
+        .Some(v) => v.trim()
+        .None => "linux"
+    }
+    if acr_net.parse_os_family(req_os).is_none() {
+        std.sys.Stdio.eprintln("invalid --os '$req_os' (expected linux|darwin)")
+        return 2
+    }
+
+    let req_arch = match find_flag_value(args, "--arch") {
+        .Some(v) => v.trim()
+        .None => "any"
+    }
+    if acr_net.parse_cpu_arch(req_arch).is_none() {
+        std.sys.Stdio.eprintln("invalid --arch '$req_arch' (expected x86_64|aarch64|any)")
+        return 2
+    }
+
+    let labels = match find_flag_value(args, "--labels") {
+        .Some(raw) => parse_csv_list(raw)
+        .None => []
+    }
+    let jit_cfg = match find_flag_value(args, "--jit") {
+        .Some(raw) => raw.clone()
+        .None => ""
+    }
+    let cpu_milli = match parse_u64_flag(args, "--cpu-milli", 1000u64) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let mem_mb = match parse_u64_flag(args, "--mem-mb", 1024u64) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    let disk_mb = match parse_u64_flag(args, "--disk-mb", 5000u64) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+
+    let is_fork = has_flag(args, "--fork")
+    let base_branch = match find_flag_value(args, "--base-branch") {
+        .Some(b) => b.trim()
+        .None => "main"
+    }
+    let head_scope = match find_flag_value(args, "--head-scope") {
+        .Some(h) => h.trim()
+        .None => if is_fork { "fork-pr" } else { base_branch.clone() }
+    }
+
+    let enq_req = acr_net.DebugEnqueueRequest {
+        job_id,
+        repo_full_name: repo,
+        required_os: req_os,
+        required_arch: req_arch,
+        labels,
+        cpu_milli,
+        mem_mb,
+        disk_mb,
+        is_untrusted_fork: is_fork,
+        base_branch,
+        head_scope,
+        jit_config: jit_cfg,
+    }
+    let resp = acr_net.client_debug_enqueue(hub_url, enq_req) catch {
+        err => return report_ctl_net_error(err)
+    }
+    write_simple_ctl_result(resp, enq_req.job_id, as_json)?
+}
+
+/// Entry point for `acr ctl <subcommand> ...` (`args` excludes the leading `"ctl"` token).
+pub fn run_ctl(args: [str]) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if args.is_empty() || has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out(ctl_usage_text())?
+        return 0
+    }
+    let value_flags: Vec<str> = [
+        "--hub",
+        "--job-id",
+        "--repo",
+        "--os",
+        "--arch",
+        "--labels",
+        "--jit",
+        "--cpu-milli",
+        "--mem-mb",
+        "--disk-mb",
+        "--base-branch",
+        "--head-scope",
+    ]
+    let pos = positional_args(args, value_flags.view_of())
+    if pos.is_empty() {
+        std.sys.Stdio.eprintln(ctl_usage_text())
+        return 2
+    }
+
+    let hub_url = resolve_ctl_hub_url(args)
+    let as_json = has_flag(args, "--json")
+
+    match pos[0] {
+        "status" => run_ctl_status(hub_url, as_json)?
+        "enqueue" => run_ctl_enqueue(hub_url, args, as_json)?
+        "spoke" => {
+            if pos.len() < 2 {
+                std.sys.Stdio.eprintln("acr ctl spoke requires ls|drain|undrain|evict\n${ctl_usage_text()}")
+                return 2
+            }
+            match pos[1] {
+                "ls" | "list" => run_ctl_spoke_ls(hub_url, as_json)?
+                "drain" => {
+                    if pos.len() < 3 || pos[2].trim().is_empty() {
+                        std.sys.Stdio.eprintln("acr ctl spoke drain requires <spoke_id>")
+                        return 2
+                    }
+                    let spoke_id = pos[2].trim()
+                    let resp = acr_net.client_ctl_drain(hub_url, spoke_id, true) catch {
+                        err => return report_ctl_net_error(err)
+                    }
+                    write_simple_ctl_result(resp, spoke_id, as_json)?
+                }
+                "undrain" => {
+                    if pos.len() < 3 || pos[2].trim().is_empty() {
+                        std.sys.Stdio.eprintln("acr ctl spoke undrain requires <spoke_id>")
+                        return 2
+                    }
+                    let spoke_id = pos[2].trim()
+                    let resp = acr_net.client_ctl_drain(hub_url, spoke_id, false) catch {
+                        err => return report_ctl_net_error(err)
+                    }
+                    write_simple_ctl_result(resp, spoke_id, as_json)?
+                }
+                "evict" => {
+                    if pos.len() < 3 || pos[2].trim().is_empty() {
+                        std.sys.Stdio.eprintln("acr ctl spoke evict requires <spoke_id>")
+                        return 2
+                    }
+                    let spoke_id = pos[2].trim()
+                    let force = has_flag(args, "--force")
+                    let resp = acr_net.client_ctl_evict(hub_url, spoke_id, force) catch {
+                        err => return report_ctl_net_error(err)
+                    }
+                    write_simple_ctl_result(resp, spoke_id, as_json)?
+                }
+                other => {
+                    std.sys.Stdio.eprintln("unknown 'acr ctl spoke' action '$other'")
+                    2
+                }
+            }
+        }
+        "job" => {
+            if pos.len() < 2 {
+                std.sys.Stdio.eprintln("acr ctl job requires cancel <job_id>")
+                return 2
+            }
+            match pos[1] {
+                "cancel" => {
+                    if pos.len() < 3 || pos[2].trim().is_empty() {
+                        std.sys.Stdio.eprintln("acr ctl job cancel requires <job_id>")
+                        return 2
+                    }
+                    let job_id = pos[2].trim()
+                    let resp = acr_net.client_ctl_cancel_job(hub_url, job_id) catch {
+                        err => return report_ctl_net_error(err)
+                    }
+                    write_simple_ctl_result(resp, job_id, as_json)?
+                }
+                other => {
+                    std.sys.Stdio.eprintln("unknown 'acr ctl job' action '$other'")
+                    2
+                }
+            }
+        }
+        other => {
+            std.sys.Stdio.eprintln("unknown ctl subcommand '$other'\n${ctl_usage_text()}")
+            2
+        }
+    }
+}

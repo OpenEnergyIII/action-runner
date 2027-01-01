@@ -1,0 +1,27 @@
+[node]
+mode = "hub"
+cluster_id = "fuzz-cf"
+node_id = "hub-01"
+
+[network]
+preset = "cloudflare_one"
+hub_url = "https://acr-hub.internal:8443"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 30
+hub_force_reclaim_timeout_secs = 45
+auto_force_reclaim_dead_spokes = true
+
+[sandbox]
+driver = "auto"
+deny_rfc1918_egress = true
+egress_allow_endpoints = ["https://registry.example.com:443"]
+
+[[forges]]
+id = "gh-fuzz"
+type = "github_scale_set"
+url = "https://api.github.com"
+scale_set_name = "acr-fuzz"
+credentials_secret_ref = "env:ACR_GITHUB_TOKEN"

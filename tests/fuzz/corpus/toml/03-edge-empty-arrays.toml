@@ -1,0 +1,10 @@
+[node]
+mode = "spoke"
+cluster_id = "edge-case"
+node_id = "spoke-edge"
+
+[sandbox]
+driver = "oci"
+oci_runtime = ""
+deny_rfc1918_egress = true
+egress_allow_endpoints = []

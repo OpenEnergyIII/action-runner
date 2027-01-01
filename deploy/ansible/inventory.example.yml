@@ -1,0 +1,17 @@
+all:
+  children:
+    acr_hub:
+      hosts:
+        home-hub-01:
+          ansible_host: 192.168.1.50
+          ansible_user: ubuntu
+    acr_spokes:
+      hosts:
+        worker-linux-01:
+          ansible_host: 192.168.1.51
+          ansible_user: ubuntu
+          acr_ci_bridge: acrci0
+        worker-linux-02:
+          ansible_host: 192.168.1.52
+          ansible_user: ubuntu
+          acr_ci_bridge: acrci0

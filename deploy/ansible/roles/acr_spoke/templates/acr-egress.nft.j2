@@ -1,0 +1,16 @@
+# Managed by action-runner (acr) Ansible role — Fail-Closed CI Egress Fence
+table inet acr_egress {
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "{{ acr_ci_bridge }}" ct state established,related accept
+{% for ep in acr_egress_allow_endpoints | default([]) %}
+        iifname "{{ acr_ci_bridge }}" ip daddr {{ ep }} accept
+{% endfor %}
+        # Block cloud metadata, home LAN (RFC1918), Tailscale/CGNAT, IPv6 ULA, and sibling sandboxes
+        iifname "{{ acr_ci_bridge }}" ip daddr 169.254.0.0/16 drop
+        iifname "{{ acr_ci_bridge }}" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } drop
+        iifname "{{ acr_ci_bridge }}" ip6 daddr fc00::/7 drop
+        iifname "{{ acr_ci_bridge }}" ip daddr 100.64.0.0/10 drop
+        iifname "{{ acr_ci_bridge }}" oifname "{{ acr_ci_bridge }}" drop
+    }
+}

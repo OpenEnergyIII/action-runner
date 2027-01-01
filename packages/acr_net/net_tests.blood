@@ -1,0 +1,767 @@
+namespace acr_net
+
+priv fn make_test_hub_key() -> acr_crypto.SigningKey
+    needs { crypto.Crypto } fails { acr_crypto.CryptoError } {
+    let seed: [u8; 32] = [
+        0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8,
+        0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+    ]
+    acr_crypto.SigningKey.from_seed(1u32, seed)?
+}
+
+priv fn make_test_spoke_key(tag: u8) -> acr_crypto.SigningKey
+    needs { crypto.Crypto } fails { acr_crypto.CryptoError } {
+    let seed: [u8; 32] = [tag; 32]
+    acr_crypto.SigningKey.from_seed(10u32 + tag.to_u32(), seed)?
+}
+
+priv fn mint_join_token_json(
+    hub_key: acr_crypto.SigningKey,
+    cluster_id: str,
+    spoke_id: str,
+    now_s: i64,
+) -> str needs { crypto.Crypto } fails { acr_crypto.CryptoError } {
+    let claims = acr_crypto.JoinTokenClaimsV1 {
+        version: acr_crypto.TOKEN_VERSION_V1,
+        cluster_id: cluster_id.clone(),
+        spoke_id: spoke_id.clone(),
+        root_ca_fp: hub_key.pubkey_fp_hex.clone(),
+        nonce: "nonce-$spoke_id-$now_s",
+        issued_at_s: now_s,
+        expires_at_s: now_s + 600,
+        hub_key_id: hub_key.key_id,
+    }
+    let signed = acr_crypto.sign_join_token(hub_key, claims)?
+    std.json.encode(signed)
+}
+
+priv fn sample_enroll_req(
+    cluster_id: str,
+    spoke_id: str,
+    spoke_key: acr_crypto.SigningKey,
+    join_token_json: str,
+) -> EnrollRequest {
+    EnrollRequest {
+        cluster_id: cluster_id.clone(),
+        spoke_id: spoke_id.clone(),
+        host_os: "linux",
+        arch: "x86_64",
+        driver_id: "firecracker",
+        supports_strict_vm: true,
+        labels: ["self-hosted", "linux", "x64"],
+        total_cpu_milli: 8000,
+        total_mem_mb: 16384,
+        total_disk_mb: 100_000,
+        max_darwin_vms: 0,
+        pubkey_hex: spoke_key.pubkey_hex.clone(),
+        pubkey_fp_hex: spoke_key.pubkey_fp_hex.clone(),
+        join_token_json: join_token_json.clone(),
+    }
+}
+
+test "full lifecycle: enroll -> enqueue -> schedule -> signed LeaseToken -> heartbeat -> AckStart -> Completed -> status" {
+    provide { crypto.Unaudited } {
+        let hub_key = make_test_hub_key()?
+        let spoke_key = make_test_spoke_key(1u8)?
+        let jt_json = mint_join_token_json(hub_key, "cluster-home-01", "spoke-linux-01", 1000)?
+        let rt = HubRuntimeState.new("cluster-home-01", move hub_key, true)
+
+        // 0. Healthcheck
+        let (h_st, h_body) = rt.handle_http_request("GET", "/healthz", "", 1000)
+        assert h_st == 200
+        let h_dto = std.json.decode<SimpleResponse>(h_body)?
+        assert h_dto.ok
+
+        // 1. Spoke enrolls with signed JoinToken
+        let enroll_req = sample_enroll_req("cluster-home-01", "spoke-linux-01", spoke_key, jt_json)
+        let (e_st, e_body) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/enroll",
+            std.json.encode(enroll_req),
+            1000,
+        )
+        assert e_st == 200
+        let enroll_resp = std.json.decode<EnrollResponse>(e_body)?
+        assert enroll_resp.ok
+        assert enroll_resp.cluster_id == "cluster-home-01"
+        assert enroll_resp.spoke_id == "spoke-linux-01"
+        assert enroll_resp.heartbeat_interval_secs == 5
+        assert enroll_resp.spoke_self_fence_timeout_secs == 30
+
+        // Spoke initializes local trust store from Hub's verifying key
+        let spoke_ring = acr_crypto.KeyRing.new(enroll_resp.hub_verifying_key)
+
+        // 2. Enqueue untrusted fork job via /v2/debug/enqueue
+        let enq_req = DebugEnqueueRequest {
+            job_id: "job-pr-42",
+            repo_full_name: "example/service",
+            required_os: "linux",
+            required_arch: "x86_64",
+            labels: ["self-hosted", "linux"],
+            cpu_milli: 2000,
+            mem_mb: 4096,
+            disk_mb: 20_000,
+            is_untrusted_fork: true,
+            base_branch: "main",
+            head_scope: "pr-42",
+            jit_config: "SYNTHETIC_JIT_CONFIG_PR_42",
+        }
+        let (q_st, q_body) = rt.handle_http_request(
+            "POST",
+            "/v2/debug/enqueue",
+            std.json.encode(enq_req),
+            1001,
+        )
+        assert q_st == 200
+        assert std.json.decode<SimpleResponse>(q_body)?.ok
+
+        // Status immediately after enqueue (before schedule_and_dispatch) shows 1 queued job
+        let (_, st_queued_body) = rt.handle_http_request("GET", "/v2/ctl/status", "", 1001)
+        let st_queued = std.json.decode<ClusterStatusResponse>(st_queued_body)?
+        assert st_queued.jobs_queued == 1
+        assert st_queued.spokes_online == 1
+
+        // 3. Schedule & sign LeaseTokenClaimsV1
+        rt.schedule_and_dispatch(1002)
+        assert rt.cluster.check_invariants().is_empty()
+
+        // 4. Spoke heartbeat receives LaunchLease with valid Ed25519-signed LeaseToken
+        let hb_req = HeartbeatRequest {
+            spoke_id: "spoke-linux-01",
+            active_job_ids: [],
+            now_s: 1003,
+        }
+        let (hb_st, hb_body) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(hb_req),
+            1003,
+        )
+        assert hb_st == 200
+        let hb_resp = std.json.decode<HeartbeatResponse>(hb_body)?
+        assert hb_resp.ok
+        assert hb_resp.server_time_s == 1003
+        assert hb_resp.commands.len() == 1
+        let cmd = hb_resp.commands[0].clone()
+        assert cmd.kind == .LaunchLease
+        assert cmd.job_id == "job-pr-42"
+        assert cmd.generation == 1
+        assert cmd.strict_vm
+        assert cmd.jit_config == "SYNTHETIC_JIT_CONFIG_PR_42"
+
+        // Spoke cryptographically verifies signed_lease_json against its local key fingerprint
+        let signed_lease = std.json.decode<acr_crypto.SignedLeaseToken>(cmd.signed_lease_json)?
+        let verified_claims = acr_crypto.verify_lease_token(
+            spoke_ring,
+            signed_lease,
+            spoke_key.pubkey_fp_hex,
+            1003,
+        )?
+        assert verified_claims.job_id == "job-pr-42"
+        assert verified_claims.spoke_id == "spoke-linux-01"
+        assert verified_claims.generation == 1
+        assert verified_claims.is_untrusted_fork
+        assert verified_claims.strict_vm_isolation
+        assert verified_claims.cache_write_namespace == "isolated/example/service/fork/pr-42"
+
+        // Second heartbeat without new work drains empty commands
+        let (_, hb2_body) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(hb_req),
+            1004,
+        )
+        assert std.json.decode<HeartbeatResponse>(hb2_body)?.commands.is_empty()
+
+        // 5. Spoke reports AckStart
+        let ack_req = LeaseReportRequest {
+            spoke_id: "spoke-linux-01",
+            job_id: "job-pr-42",
+            generation: 1,
+            kind: .AckStart,
+            detail: "microvm booted",
+        }
+        let (ack_st, _) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/report",
+            std.json.encode(ack_req),
+            1005,
+        )
+        assert ack_st == 200
+
+        let (_, st_run_body) = rt.handle_http_request("GET", "/v2/ctl/status", "", 1005)
+        let st_run = std.json.decode<ClusterStatusResponse>(st_run_body)?
+        assert st_run.jobs_running == 1
+        assert st_run.leases_active == 1
+        assert st_run.spokes[0].free.mem_mb == 16384 - 4096
+
+        // 6. Spoke reports Completed after destroying sandbox
+        let done_req = LeaseReportRequest {
+            spoke_id: "spoke-linux-01",
+            job_id: "job-pr-42",
+            generation: 1,
+            kind: .Completed,
+            detail: "exit 0",
+        }
+        let (done_st, _) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/report",
+            std.json.encode(done_req),
+            1010,
+        )
+        assert done_st == 200
+
+        // 7. Final status confirms budget refund, job Done, 0 invariant violations
+        let (_, st_done_body) = rt.handle_http_request("GET", "/v2/ctl/status", "", 1010)
+        let st_done = std.json.decode<ClusterStatusResponse>(st_done_body)?
+        assert st_done.jobs_done == 1
+        assert st_done.jobs_running == 0
+        assert st_done.leases_active == 0
+        assert st_done.leases.is_empty()
+        assert st_done.spokes[0].free == st_done.spokes[0].total
+        assert rt.cluster.check_invariants().is_empty()
+    }
+}
+
+test "admin ctl routes: drain, undrain, job cancel, and spoke force-evict with key revocation" {
+    provide { crypto.Unaudited } {
+        let hub_key = make_test_hub_key()?
+        let spoke1_key = make_test_spoke_key(1u8)?
+        let spoke2_key = make_test_spoke_key(2u8)?
+        let jt1 = mint_join_token_json(hub_key, "cluster-ctl", "spoke-01", 2000)?
+        let jt2 = mint_join_token_json(hub_key, "cluster-ctl", "spoke-02", 2000)?
+        let rt = HubRuntimeState.new("cluster-ctl", move hub_key, true)
+
+        let (s1_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/enroll",
+            std.json.encode(sample_enroll_req("cluster-ctl", "spoke-01", spoke1_key, jt1)),
+            2000,
+        )
+        assert s1_code == 200
+
+        // Drain spoke-01 -> receives DrainNotice on heartbeat & will not take queued jobs
+        let (dr_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/ctl/spoke/drain",
+            std.json.encode(SpokeTargetRequest { spoke_id: "spoke-01", force: false }),
+            2001,
+        )
+        assert dr_code == 200
+
+        let (_, dr_hb_body) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(HeartbeatRequest { spoke_id: "spoke-01", active_job_ids: [], now_s: 2002 }),
+            2002,
+        )
+        let dr_hb = std.json.decode<HeartbeatResponse>(dr_hb_body)?
+        assert dr_hb.commands.len() == 1
+        assert dr_hb.commands[0].kind == .DrainNotice
+
+        let job_a = DebugEnqueueRequest {
+            job_id: "job-a",
+            repo_full_name: "example/repo",
+            required_os: "linux",
+            required_arch: "x86_64",
+            labels: ["self-hosted", "linux"],
+            cpu_milli: 2000,
+            mem_mb: 2048,
+            disk_mb: 10_000,
+            is_untrusted_fork: false,
+            base_branch: "main",
+            head_scope: "main",
+            jit_config: "",
+        }
+        let _ = rt.handle_http_request("POST", "/v2/debug/enqueue", std.json.encode(job_a), 2003)
+        rt.schedule_and_dispatch(2003)
+        assert rt.cluster.leases.is_empty()
+
+        // Undrain spoke-01 -> immediately schedules job-a!
+        let (un_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/ctl/spoke/undrain",
+            std.json.encode(SpokeTargetRequest { spoke_id: "spoke-01", force: false }),
+            2004,
+        )
+        assert un_code == 200
+        assert rt.cluster.leases.len() == 1
+
+        // Dispatch & AckStart job-a on spoke-01
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(HeartbeatRequest { spoke_id: "spoke-01", active_job_ids: [], now_s: 2005 }),
+            2005,
+        )
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/report",
+            std.json.encode(LeaseReportRequest {
+                spoke_id: "spoke-01",
+                job_id: "job-a",
+                generation: 1,
+                kind: .AckStart,
+                detail: "",
+            }),
+            2006,
+        )
+
+        // Cancel job-a -> transitions lease to Reclaiming & queues FencedTeardown
+        let (can_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/ctl/job/cancel",
+            std.json.encode(CancelJobRequest { job_id: "job-a" }),
+            2007,
+        )
+        assert can_code == 200
+        let (_, td_hb_body) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(HeartbeatRequest { spoke_id: "spoke-01", active_job_ids: ["job-a"], now_s: 2008 }),
+            2008,
+        )
+        let td_hb = std.json.decode<HeartbeatResponse>(td_hb_body)?
+        assert td_hb.commands.len() == 1
+        assert td_hb.commands[0].kind == .FencedTeardown
+        assert td_hb.commands[0].job_id == "job-a"
+
+        // Spoke confirms teardown via Reclaimed -> lease removed & budget refunded
+        let (rec_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/report",
+            std.json.encode(LeaseReportRequest {
+                spoke_id: "spoke-01",
+                job_id: "job-a",
+                generation: 1,
+                kind: .Reclaimed,
+                detail: "destroyed",
+            }),
+            2009,
+        )
+        assert rec_code == 200
+        assert rt.cluster.leases.is_empty()
+        assert rt.cluster.jobs[0].status == .Cancelled
+
+        // Enqueue job-b onto spoke-01, enroll spoke-02, then test non-forced vs forced evict of spoke-01
+        let job_b = DebugEnqueueRequest {
+            job_id: "job-b",
+            repo_full_name: "example/repo",
+            required_os: "linux",
+            required_arch: "x86_64",
+            labels: ["self-hosted", "linux"],
+            cpu_milli: 2000,
+            mem_mb: 2048,
+            disk_mb: 10_000,
+            is_untrusted_fork: false,
+            base_branch: "main",
+            head_scope: "main",
+            jit_config: "",
+        }
+        let _ = rt.handle_http_request("POST", "/v2/debug/enqueue", std.json.encode(job_b), 2010)
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(HeartbeatRequest { spoke_id: "spoke-01", active_job_ids: [], now_s: 2011 }),
+            2011,
+        )
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/report",
+            std.json.encode(LeaseReportRequest {
+                spoke_id: "spoke-01",
+                job_id: "job-b",
+                generation: 2,
+                kind: .AckStart,
+                detail: "",
+            }),
+            2012,
+        )
+
+        // Enroll backup spoke-02
+        let (s2_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/enroll",
+            std.json.encode(sample_enroll_req("cluster-ctl", "spoke-02", spoke2_key, jt2)),
+            2012,
+        )
+        assert s2_code == 200
+
+        // Non-forced evict while holding active lease must return 400
+        let (ev_fail_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/ctl/spoke/evict",
+            std.json.encode(SpokeTargetRequest { spoke_id: "spoke-01", force: false }),
+            2013,
+        )
+        assert ev_fail_code == 400
+
+        // Forced evict revokes spoke-01 key, reclaims job-b, removes spoke-01, and reschedules job-b onto spoke-02!
+        let (ev_ok_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/ctl/spoke/evict",
+            std.json.encode(SpokeTargetRequest { spoke_id: "spoke-01", force: true }),
+            2014,
+        )
+        assert ev_ok_code == 200
+        assert rt.keyring.is_spoke_revoked(spoke1_key.pubkey_fp_hex)
+        assert rt.cluster.spokes.len() == 1
+        assert rt.cluster.spokes[0].spoke_id == "spoke-02"
+        assert rt.cluster.leases.len() == 1
+        assert rt.cluster.leases[0].spoke_id == "spoke-02"
+        assert rt.cluster.leases[0].job_id == "job-b"
+        assert rt.cluster.leases[0].generation == 3
+        assert rt.cluster.check_invariants().is_empty()
+
+        // Evicted spoke-01 cannot re-enroll because its public key fingerprint is revoked (403)
+        let (re_enroll_code, _) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/enroll",
+            std.json.encode(sample_enroll_req("cluster-ctl", "spoke-01", spoke1_key, jt1)),
+            2015,
+        )
+        assert re_enroll_code == 403
+    }
+}
+
+test "tick_fencing disconnects silent spokes at 15s and force-reclaims fenced leases at 45s" {
+    provide { crypto.Unaudited } {
+        let hub_key = make_test_hub_key()?
+        let spoke1_key = make_test_spoke_key(1u8)?
+        let spoke2_key = make_test_spoke_key(2u8)?
+        let jt1 = mint_join_token_json(hub_key, "cluster-fence", "spoke-dead", 3000)?
+        let jt2 = mint_join_token_json(hub_key, "cluster-fence", "spoke-live", 3000)?
+        let rt = HubRuntimeState.with_options(
+            "cluster-fence",
+            move hub_key,
+            HubRuntimeOptions {
+                allow_local_enqueue: true,
+                heartbeat_interval_secs: 5,
+                hub_disconnect_timeout_secs: 15,
+                spoke_self_fence_timeout_secs: 30,
+                hub_force_reclaim_timeout_secs: 45,
+                auto_force_reclaim: true,
+            },
+        )
+
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/enroll",
+            std.json.encode(sample_enroll_req("cluster-fence", "spoke-dead", spoke1_key, jt1)),
+            3000,
+        )
+        let job_req = DebugEnqueueRequest {
+            job_id: "job-fenced-1",
+            repo_full_name: "example/repo",
+            required_os: "linux",
+            required_arch: "x86_64",
+            labels: ["self-hosted", "linux"],
+            cpu_milli: 2000,
+            mem_mb: 4096,
+            disk_mb: 10_000,
+            is_untrusted_fork: true,
+            base_branch: "main",
+            head_scope: "pr-9",
+            jit_config: "",
+        }
+        let _ = rt.handle_http_request("POST", "/v2/debug/enqueue", std.json.encode(job_req), 3000)
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(HeartbeatRequest { spoke_id: "spoke-dead", active_job_ids: [], now_s: 3000 }),
+            3000,
+        )
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/report",
+            std.json.encode(LeaseReportRequest {
+                spoke_id: "spoke-dead",
+                job_id: "job-fenced-1",
+                generation: 1,
+                kind: .AckStart,
+                detail: "",
+            }),
+            3000,
+        )
+
+        // At t=3010 (10s elapsed < 15s), spoke-dead remains online and lease stays Active
+        rt.tick_fencing(3010)
+        assert rt.cluster.spokes[0].online
+        assert rt.cluster.leases[0].phase == .Active
+
+        // At t=3015 (15s elapsed >= hub_disconnect_timeout_secs), spoke-dead goes offline
+        // and lease enters Reclaiming WITHOUT freeing budget or re-queuing job yet!
+        rt.tick_fencing(3015)
+        assert !rt.cluster.spokes[0].online
+        assert !rt.cluster.spokes[0].fenced
+        assert rt.cluster.leases.len() == 1
+        assert rt.cluster.leases[0].phase == .Reclaiming
+        assert rt.cluster.jobs[0].status == .Running
+        assert rt.cluster.check_invariants().is_empty()
+
+        // Enroll healthy spoke-live at t=3030; job-fenced-1 MUST NOT double-schedule before 45s horizon!
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/enroll",
+            std.json.encode(sample_enroll_req("cluster-fence", "spoke-live", spoke2_key, jt2)),
+            3030,
+        )
+        rt.tick_fencing(3030)
+        rt.schedule_and_dispatch(3030)
+        assert rt.cluster.leases.len() == 1
+        assert rt.cluster.leases[0].spoke_id == "spoke-dead"
+
+        // At t=3045 (45s elapsed >= hub_force_reclaim_timeout_secs), spoke-dead is marked fenced
+        // and job-fenced-1 is force-reclaimed back to Queued, then rescheduled onto spoke-live!
+        let _ = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(HeartbeatRequest { spoke_id: "spoke-live", active_job_ids: [], now_s: 3040 }),
+            3040,
+        )
+        rt.tick_fencing(3045)
+        assert rt.cluster.spokes[0].fenced
+        assert rt.cluster.leases.is_empty()
+        assert rt.cluster.jobs[0].status == .Queued
+        assert rt.cluster.check_invariants().is_empty()
+
+        // Next heartbeat from spoke-live picks up job-fenced-1 with generation 2!
+        let (_, live_hb_body) = rt.handle_http_request(
+            "POST",
+            "/v2/spoke/heartbeat",
+            std.json.encode(HeartbeatRequest { spoke_id: "spoke-live", active_job_ids: [], now_s: 3045 }),
+            3045,
+        )
+        let live_hb = std.json.decode<HeartbeatResponse>(live_hb_body)?
+        assert live_hb.commands.len() == 1
+        assert live_hb.commands[0].kind == .LaunchLease
+        assert live_hb.commands[0].job_id == "job-fenced-1"
+        assert live_hb.commands[0].generation == 2
+        assert rt.cluster.check_invariants().is_empty()
+    }
+}
+
+test "HubHttpHandler + HubConnLayer frames HTTP/1.1 responses and persists WAL events & snapshots" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        crypto.Unaudited,
+        sql.sqlite.Memory,
+    } {
+        acr_store.init_schema()?
+
+        let hub_key = make_test_hub_key()?
+        let spoke_key = make_test_spoke_key(3u8)?
+        let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let jt_json = mint_join_token_json(hub_key, "cluster-http", "spoke-http-01", now_s.to_i64())?
+
+        let rt = HubRuntimeState.new("cluster-http", move hub_key, false)
+        let handler = HubHttpHandler.new(move rt)
+        let shared = std.sync.Shared.new_mutex<HubHttpHandler>(move handler)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let date_cache = http.DateCache.new()
+        let now = date_cache.now()
+
+        provide { HubConnLayer(shared) } {
+            // 1. Read-only GET /healthz with Connection: close -> 200 OK, Content-Type: application/json, Connection: close, 0 WAL events
+            let c1 = http.Conn.open(http.Config {}, now.ms)
+            c1.rx.push_str("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            http.received_handler_service(mut c1, http.Config {}, now)
+            let wire1 = c1.tx.to_str()?
+            assert wire1.starts_with("HTTP/1.1 200 OK\r\n")
+            assert wire1.contains("Content-Type: application/json\r\n")
+            assert wire1.contains("Connection: close\r\n")
+            assert wire1.contains("Content-Length: ")
+            assert wire1.ends_with("{\"ok\":true,\"message\":\"ok\"}")
+            assert acr_store.count_events()? == 0
+
+            // 2. Forbidden POST /v2/debug/enqueue when allow_local_enqueue == false -> 403 Forbidden, 0 WAL events
+            let c2 = http.Conn.open(http.Config {}, now.ms)
+            let bad_enq = "{\"job_id\":\"j1\",\"repo_full_name\":\"example/r\",\"required_os\":\"linux\",\"required_arch\":\"x86_64\",\"labels\":[],\"cpu_milli\":1000,\"mem_mb\":1024,\"disk_mb\":1000,\"is_untrusted_fork\":false,\"base_branch\":\"main\",\"head_scope\":\"main\"}"
+            let req2 = "POST /v2/debug/enqueue HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bad_enq.len()}\r\n\r\n$bad_enq"
+            c2.rx.push_str(req2)
+            http.received_handler_service(mut c2, http.Config {}, now)
+            let wire2 = c2.tx.to_str()?
+            assert wire2.starts_with("HTTP/1.1 403 Forbidden\r\n")
+            assert !wire2.contains("Connection: close\r\n")
+            assert acr_store.count_events()? == 0
+
+            // 3. Unknown route -> 404 Not Found
+            let c3 = http.Conn.open(http.Config {}, now.ms)
+            c3.rx.push_str("GET /v2/unknown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            http.received_handler_service(mut c3, http.Config {}, now)
+            assert c3.tx.to_str()?.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+            // 4. Mutating POST /v2/spoke/enroll -> 200 OK AND commits WAL event + spoke snapshot to SQLite!
+            let enroll_payload = std.json.encode(sample_enroll_req(
+                "cluster-http",
+                "spoke-http-01",
+                spoke_key,
+                jt_json,
+            ))
+            let c4 = http.Conn.open(http.Config {}, now.ms)
+            let req4 = "POST /v2/spoke/enroll HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${enroll_payload.len()}\r\n\r\n$enroll_payload"
+            c4.rx.push_str(req4)
+            http.received_handler_service(mut c4, http.Config {}, now)
+            let wire4 = c4.tx.to_str()?
+            assert wire4.starts_with("HTTP/1.1 200 OK\r\n")
+            assert wire4.contains("Connection: close\r\n")
+            assert acr_store.count_events()? == 1
+            assert acr_store.count_spokes()? == 1
+
+            let recovered = acr_store.load_recovery_state()?
+            assert recovered.spokes.len() == 1
+            assert recovered.spokes[0].spoke_id == "spoke-http-01"
+            assert !recovered.spokes[0].online
+            assert recovered.check_invariants().is_empty()
+        }
+    }
+}
+
+test "HubClient outbound helpers communicate cleanly via http.Client.Stub and propagate NetError" {
+    provide { crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let hub_url = "https://hub.example.invalid/"
+        let hub_key = make_test_hub_key()?
+        let spoke_key = make_test_spoke_key(5u8)?
+        let jt_json = mint_join_token_json(hub_key, "cluster-stub", "spoke-stub-01", 5000)?
+
+        // Stub all 8 client routes
+        http.ClientStubCtrl.on_json(
+            http.Method.Get,
+            "/healthz",
+            200,
+            SimpleResponse { ok: true, message: "ok" },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/spoke/enroll",
+            200,
+            EnrollResponse {
+                ok: true,
+                cluster_id: "cluster-stub",
+                spoke_id: "spoke-stub-01",
+                hub_verifying_key: hub_key.verifying_key(),
+                heartbeat_interval_secs: 5,
+                spoke_self_fence_timeout_secs: 30,
+            },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/spoke/heartbeat",
+            200,
+            HeartbeatResponse {
+                ok: true,
+                server_time_s: 5005,
+                commands: [HubCommand.noop()],
+            },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/spoke/report",
+            200,
+            SimpleResponse { ok: true, message: "accepted" },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Get,
+            "/v2/ctl/status",
+            200,
+            ClusterStatusResponse {
+                cluster_id: "cluster-stub",
+                spokes_total: 1,
+                spokes_online: 1,
+                jobs_queued: 0,
+                jobs_running: 0,
+                jobs_done: 3,
+                leases_active: 0,
+                leases_reclaiming: 0,
+                next_generation: 4,
+                spokes: [],
+                jobs: [],
+                leases: [],
+            },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/ctl/spoke/drain",
+            200,
+            SimpleResponse { ok: true, message: "spoke draining" },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/ctl/spoke/undrain",
+            200,
+            SimpleResponse { ok: true, message: "spoke undrained" },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/ctl/spoke/evict",
+            200,
+            SimpleResponse { ok: true, message: "spoke evicted" },
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            "/v2/ctl/job/cancel",
+            404,
+            SimpleResponse { ok: false, message: "unknown job_id" },
+        )
+
+        assert client_healthz(hub_url)?
+
+        let enroll_out = client_enroll(
+            hub_url,
+            sample_enroll_req("cluster-stub", "spoke-stub-01", spoke_key, jt_json),
+        )?
+        assert enroll_out.ok && enroll_out.spoke_id == "spoke-stub-01"
+
+        let hb_out = client_heartbeat(
+            hub_url,
+            HeartbeatRequest { spoke_id: "spoke-stub-01", active_job_ids: [], now_s: 5005 },
+        )?
+        assert hb_out.ok && hb_out.commands.len() == 1 && hb_out.commands[0].kind == .Noop
+
+        let rep_out = client_report(
+            hub_url,
+            LeaseReportRequest {
+                spoke_id: "spoke-stub-01",
+                job_id: "j-1",
+                generation: 1,
+                kind: .Completed,
+                detail: "done",
+            },
+        )?
+        assert rep_out.ok
+
+        let status_out = client_ctl_status(hub_url)?
+        assert status_out.jobs_done == 3 && status_out.next_generation == 4
+
+        let dr_out = client_ctl_drain(hub_url, "spoke-stub-01", true)?
+        assert dr_out.ok && dr_out.message == "spoke draining"
+
+        let un_out = client_ctl_drain(hub_url, "spoke-stub-01", false)?
+        assert un_out.ok && un_out.message == "spoke undrained"
+
+        let ev_out = client_ctl_evict(hub_url, "spoke-stub-01", true)?
+        assert ev_out.ok && ev_out.message == "spoke evicted"
+
+        // Verify HTTP 404 maps cleanly to NetError { status: 404, message }
+        let cancel_res = try client_ctl_cancel_job(hub_url, "missing-job")
+        assert cancel_res.is_err()
+        let .Err(net_err) = move cancel_res else { return }
+        assert net_err.status == 404
+        assert net_err.message.contains("unknown job_id")
+
+        // Verify URL validation & bounded reconnect backoff
+        validate_hub_url("https://hub.example.invalid")?
+        validate_hub_url("http://127.0.0.1:8443")?
+        assert (try validate_hub_url("http://203.0.113.10:8443", false)).is_err()
+        validate_hub_url("http://203.0.113.10:8443", true)?
+
+        let b0 = reconnect_backoff_ms(0, 7)
+        let b10 = reconnect_backoff_ms(10, 7)
+        assert b0 >= 500 && b0 < 750
+        assert b10 >= 15_000 && b10 <= 15_250
+    }
+}

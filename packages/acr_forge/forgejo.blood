@@ -1,0 +1,173 @@
+namespace acr_forge
+
+/// Configuration for a Forgejo / Gitea Actions runner adapter.
+@derive(Show)
+pub struct ForgejoConfig {
+    pub forge_id: str,
+    pub base_url: str,
+    pub runner_name: str,
+    pub token: std.Redacted<str>,
+    pub labels: Vec<str> = [],
+    pub timeout_ms: u64 = 30_000,
+}
+
+/// Ephemeral runner registration payload for Forgejo / Gitea Actions.
+@derive(Eq, Show, std.Json)
+pub struct ForgejoRegisterRequest {
+    pub name: str,
+    pub labels: Vec<str>,
+    pub ephemeral: bool = true,
+    pub version: str = "0.1.0",
+}
+
+/// Wire task record returned by Forgejo / Gitea Actions runner task polling.
+@derive(Eq, Show, std.Json)
+pub struct ForgejoTask {
+    @std.Json(alias: "task_id")
+    pub id: u64,
+    @std.Json(alias: "external_job_id", omit_empty: true)
+    pub job_id: Option<str>,
+    @std.Json(alias: "repository")
+    pub repo_full_name: str,
+    pub status: str = "queued",
+    pub labels: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub base_branch: Option<str>,
+    @std.Json(alias: "ref", omit_empty: true)
+    pub head_ref: Option<str>,
+    @std.Json(omit_empty: true)
+    pub base_repo: Option<str>,
+    @std.Json(omit_empty: true)
+    pub head_repo: Option<str>,
+    @std.Json(alias: "is_untrusted_fork")
+    pub is_fork_pr: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ForgejoTaskListDto {
+    pub tasks: Vec<ForgejoTask> = [],
+}
+
+/// Builds a token-authenticated ephemeral runner registration payload for Forgejo / Gitea.
+pub fn build_forgejo_register_payload(cfg: ForgejoConfig) -> ForgejoRegisterRequest {
+    let labels: Vec<str> = if cfg.labels.is_empty() {
+        ["self-hosted", "linux"]
+    } else {
+        cfg.labels.clone()
+    }
+    ForgejoRegisterRequest {
+        name: cfg.runner_name.clone(),
+        labels: move labels,
+        ephemeral: true,
+        version: "0.1.0",
+    }
+}
+
+priv fn parse_forgejo_status(status: str) -> ForgeJobEventKind fails { ForgeError } {
+    let lower = std.text.ascii_lower_str(status.trim())
+    match lower {
+        "" | "queued" | "waiting" | "pending" => .JobQueued
+        "running" | "started" | "in_progress" => .JobStarted
+        "completed" | "done" | "success" | "failure" => .JobCompleted
+        "cancelled" | "canceled" => .JobCancelled
+        _ => fail ForgeError {
+            status: 0,
+            message: "unsupported Forgejo task status '${status.trim()}'",
+        }
+    }
+}
+
+/// Converts a `ForgejoTask` wire DTO into a normalized `ForgeJobEvent`.
+pub fn map_forgejo_task_to_event(task: ForgejoTask) -> ForgeJobEvent fails { ForgeError } {
+    let kind = parse_forgejo_status(task.status)?
+    let external_job_id = if task.job_id is .Some(id) && !id.trim().is_empty() {
+        id.trim()
+    } else {
+        "forgejo-task-${task.id}"
+    }
+
+    let base_repo = match task.base_repo {
+        .Some(r) => r.trim()
+        .None => ""
+    }
+    let head_repo = match task.head_repo {
+        .Some(r) => r.trim()
+        .None => ""
+    }
+    let cross_repo_fork = !base_repo.is_empty()
+        && !head_repo.is_empty()
+        && !std.text.eq_ignore_ascii_case(head_repo, base_repo)
+    let is_untrusted_fork = task.is_fork_pr
+        || cross_repo_fork
+        || has_fork_label(task.labels.view_of())
+
+    let (base_branch, head_scope) = derive_branch_and_scope(
+        task.base_branch,
+        .None,
+        task.head_ref,
+        is_untrusted_fork,
+    )
+
+    ForgeJobEvent {
+        message_id: task.id,
+        kind: kind,
+        external_job_id: external_job_id,
+        repo_full_name: task.repo_full_name.trim(),
+        labels: task.labels.clone(),
+        base_branch: base_branch,
+        head_scope: head_scope,
+        is_untrusted_fork: is_untrusted_fork,
+    }
+}
+
+/// Parses a Forgejo / Gitea tasks JSON response (`{"tasks":[...]}` or `[...]`) into `ForgeJobEvent`s.
+pub fn parse_forgejo_tasks(payload: str) -> Vec<ForgeJobEvent> fails { ForgeError } {
+    let trimmed = payload.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let tasks: Vec<ForgejoTask> = if trimmed.starts_with("[") {
+        std.json.decode<Vec<ForgejoTask>>(trimmed) catch {
+            std.json.Bad { .. } => fail ForgeError {
+                status: 0,
+                message: "failed to decode Forgejo task array JSON",
+            }
+        }
+    } else {
+        let env = std.json.decode<ForgejoTaskListDto>(trimmed) catch {
+            std.json.Bad { .. } => fail ForgeError {
+                status: 0,
+                message: "failed to decode Forgejo tasks envelope JSON",
+            }
+        }
+        env.tasks
+    }
+
+    let out: Vec<ForgeJobEvent> = []
+    for task in tasks {
+        out.push(map_forgejo_task_to_event(task)?)
+    }
+    out
+}
+
+/// Polls pending runner tasks from a Forgejo / Gitea instance:
+/// `GET ${base_url}/api/v1/actions/runners/tasks`
+pub fn fetch_forgejo_tasks(cfg: ForgejoConfig) -> Vec<ForgeJobEvent> needs { http.Client } fails { ForgeError } {
+    let base = trim_trailing_slash(cfg.base_url)
+    let url = "$base/api/v1/actions/runners/tasks"
+    let req = apply_auth_and_headers(
+        http.ClientRequest.get(url),
+        cfg.token.expose(),
+        "application/json",
+        false,
+        cfg.timeout_ms,
+    )?
+
+    let resp = send_request(req, "fetch_forgejo_tasks")?
+    if resp.status == 202u16 || resp.status == 204u16 {
+        return []
+    }
+    ensure_status_ok(resp, "fetch_forgejo_tasks")?
+    let text = response_utf8(resp, "fetch_forgejo_tasks")?
+    parse_forgejo_tasks(text)?
+}

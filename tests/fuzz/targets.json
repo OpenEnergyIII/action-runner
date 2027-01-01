@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "package": "packages/acr_fuzz",
+  "default_trials": 256,
+  "default_shrink_probes": 64,
+  "targets": [
+    {
+      "name": "toml_config_parser",
+      "description": "Fuzz acr.toml syntax parsing, section lookup, fencing inequality validation, and Cloudflare preset checks",
+      "corpus": "tests/fuzz/corpus/toml",
+      "trials": 256,
+      "timeout_secs": 30
+    },
+    {
+      "name": "wire_json_decode",
+      "description": "Fuzz Hub/Spoke control-plane wire JSON decoding for panics, truncation bugs, and invalid state transitions",
+      "corpus": "tests/fuzz/corpus/json",
+      "trials": 256,
+      "timeout_secs": 30
+    },
+    {
+      "name": "scaleset_json_decode",
+      "description": "Fuzz GitHub Actions Runner Scale Set session and JobAssigned payload parsing plus untrusted fork classification",
+      "corpus": "tests/fuzz/corpus/json",
+      "trials": 256,
+      "timeout_secs": 30
+    },
+    {
+      "name": "token_verify_tamper",
+      "description": "Fuzz join/lease/attestation token verification under byte mutation, truncation, wrong key id, and cross-spoke replay",
+      "corpus": "tests/fuzz/corpus/json",
+      "trials": 256,
+      "timeout_secs": 30
+    },
+    {
+      "name": "cache_namespace_policy",
+      "description": "Property-fuzz cache read/write namespace derivation ensuring untrusted forks never obtain protected branch write access",
+      "corpus": "tests/fuzz/corpus/json",
+      "trials": 256,
+      "timeout_secs": 30
+    }
+  ]
+}

@@ -1,0 +1,537 @@
+namespace acr_store
+
+/// Initializes the embedded SQLite schema for event-sourced Hub state recovery,
+/// Spoke crash ledger orphan sweeping, and audit logging.
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS spokes (
+    spoke_id TEXT PRIMARY KEY,
+    host_os TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    driver_id TEXT NOT NULL,
+    supports_strict_vm INTEGER NOT NULL,
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    total_cpu_milli INTEGER NOT NULL,
+    total_mem_mb INTEGER NOT NULL,
+    total_disk_mb INTEGER NOT NULL,
+    free_cpu_milli INTEGER NOT NULL,
+    free_mem_mb INTEGER NOT NULL,
+    free_disk_mb INTEGER NOT NULL,
+    max_darwin_vms INTEGER NOT NULL,
+    online INTEGER NOT NULL,
+    draining INTEGER NOT NULL,
+    fenced INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    forge_id TEXT NOT NULL,
+    repo_full_name TEXT NOT NULL,
+    required_os TEXT NOT NULL,
+    required_arch TEXT NOT NULL,
+    required_labels_json TEXT NOT NULL,
+    req_cpu_milli INTEGER NOT NULL,
+    req_mem_mb INTEGER NOT NULL,
+    req_disk_mb INTEGER NOT NULL,
+    is_untrusted_fork INTEGER NOT NULL,
+    base_branch TEXT NOT NULL,
+    head_scope TEXT NOT NULL,
+    status TEXT NOT NULL,
+    retry_count INTEGER NOT NULL,
+    max_retries INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leases (
+    job_id TEXT PRIMARY KEY,
+    spoke_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    guest_os TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    alloc_cpu_milli INTEGER NOT NULL,
+    alloc_mem_mb INTEGER NOT NULL,
+    alloc_disk_mb INTEGER NOT NULL,
+    strict_vm_isolation INTEGER NOT NULL,
+    cache_read_ns_json TEXT NOT NULL,
+    cache_write_ns TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hub_meta (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fsm_events (
+    seq_no INTEGER PRIMARY KEY AUTOINCREMENT,
+    logical_tick INTEGER NOT NULL,
+    event_kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spoke_ledger (
+    job_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    driver_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    socket_path TEXT NOT NULL,
+    ephemeral_disk_path TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at_ms INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    details_json TEXT NOT NULL
+);
+""")?
+}
+
+/// Appends a deterministic FSM event to the durable WAL table before emitting side-effects.
+pub fn append_event(
+    logical_tick: i64,
+    event_kind: str,
+    payload_json: str,
+    recorded_at_ms: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO fsm_events(logical_tick, event_kind, payload_json, recorded_at_ms) VALUES(?, ?, ?, ?)",
+        [sql.int(logical_tick), sql.text(event_kind), sql.text(payload_json), sql.int(recorded_at_ms)],
+    )?
+}
+
+@derive(Eq, Show)
+pub struct AuditEntry {
+    pub occurred_at_ms: i64,
+    pub actor: str,
+    pub action: str,
+    pub resource_id: str,
+    pub details_json: str,
+}
+
+pub fn record_audit(entry: AuditEntry) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO audit_logs(occurred_at_ms, actor, action, resource_id, details_json) VALUES(?, ?, ?, ?, ?)",
+        [
+            sql.int(entry.occurred_at_ms),
+            sql.text(entry.actor),
+            sql.text(entry.action),
+            sql.text(entry.resource_id),
+            sql.text(entry.details_json),
+        ],
+    )?
+}
+
+priv fn os_to_str(os: acr_core.OsFamily) -> str {
+    match os { .Linux => "linux", .Darwin => "darwin" }
+}
+
+priv fn str_to_os(s: str) -> acr_core.OsFamily {
+    if s == "darwin" { .Darwin } else { .Linux }
+}
+
+priv fn arch_to_str(a: acr_core.CpuArch) -> str {
+    match a { .X86_64 => "x86_64", .Aarch64 => "aarch64", .Any => "any" }
+}
+
+priv fn str_to_arch(s: str) -> acr_core.CpuArch {
+    match s {
+        "x86_64" => .X86_64
+        "aarch64" => .Aarch64
+        _ => .Any
+    }
+}
+
+priv fn status_to_str(st: acr_core.JobStatus) -> str {
+    match st {
+        .Queued => "queued"
+        .Leased => "leased"
+        .Running => "running"
+        .Done => "done"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+    }
+}
+
+priv fn str_to_status(s: str) -> acr_core.JobStatus {
+    match s {
+        "leased" => .Leased
+        "running" => .Running
+        "done" => .Done
+        "cancelled" => .Cancelled
+        "failed" => .Failed
+        _ => .Queued
+    }
+}
+
+priv fn phase_to_str(ph: acr_core.LeasePhase) -> str {
+    match ph {
+        .Minting => "minting"
+        .PendingAck => "pending_ack"
+        .Active => "active"
+        .Reclaiming => "reclaiming"
+    }
+}
+
+/// Persists a Spoke registration/update record into the materialized spokes table.
+pub fn upsert_spoke(s: acr_core.SpokeRecord) -> i64 needs { sql.Db } fails { sql.Error } {
+    let labels_json = std.json.encode(s.labels)
+    sql.exec(
+        """
+INSERT INTO spokes(
+    spoke_id, host_os, arch, driver_id, supports_strict_vm, labels_json,
+    total_cpu_milli, total_mem_mb, total_disk_mb,
+    free_cpu_milli, free_mem_mb, free_disk_mb,
+    max_darwin_vms, online, draining, fenced
+) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(spoke_id) DO UPDATE SET
+    driver_id = excluded.driver_id,
+    supports_strict_vm = excluded.supports_strict_vm,
+    labels_json = excluded.labels_json,
+    total_cpu_milli = excluded.total_cpu_milli,
+    total_mem_mb = excluded.total_mem_mb,
+    total_disk_mb = excluded.total_disk_mb,
+    free_cpu_milli = excluded.free_cpu_milli,
+    free_mem_mb = excluded.free_mem_mb,
+    free_disk_mb = excluded.free_disk_mb,
+    max_darwin_vms = excluded.max_darwin_vms,
+    online = excluded.online,
+    draining = excluded.draining,
+    fenced = excluded.fenced
+""",
+        [
+            sql.text(s.spoke_id),
+            sql.text(os_to_str(s.host_os)),
+            sql.text(arch_to_str(s.arch)),
+            sql.text(s.driver_id),
+            sql.int(if s.supports_strict_vm { 1 } else { 0 }),
+            sql.text(labels_json),
+            sql.int(s.total.cpu_milli.to_i64()),
+            sql.int(s.total.mem_mb.to_i64()),
+            sql.int(s.total.disk_mb.to_i64()),
+            sql.int(s.free.cpu_milli.to_i64()),
+            sql.int(s.free.mem_mb.to_i64()),
+            sql.int(s.free.disk_mb.to_i64()),
+            sql.int(s.max_darwin_vms.to_i64()),
+            sql.int(if s.online { 1 } else { 0 }),
+            sql.int(if s.draining { 1 } else { 0 }),
+            sql.int(if s.fenced { 1 } else { 0 }),
+        ],
+    )?
+}
+
+/// Persists the complete materialized `ClusterState` durably (WAL-before-effect checkpoint).
+pub fn save_cluster_snapshot(c: acr_core.ClusterState) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM leases", [])?
+    let _ = sql.exec("DELETE FROM jobs", [])?
+    let _ = sql.exec("DELETE FROM spokes", [])?
+    for i in 0..c.spokes.len() {
+        let _ = upsert_spoke(c.spokes[i])?
+    }
+    for i in 0..c.jobs.len() {
+        let j = c.jobs[i]
+        let labels_json = std.json.encode(j.required_labels)
+        let _ = sql.exec(
+            """
+INSERT INTO jobs(
+    job_id, forge_id, repo_full_name, required_os, required_arch, required_labels_json,
+    req_cpu_milli, req_mem_mb, req_disk_mb, is_untrusted_fork,
+    base_branch, head_scope, status, retry_count, max_retries
+) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+            [
+                sql.text(j.job_id),
+                sql.text(j.forge_id),
+                sql.text(j.repo_full_name),
+                sql.text(os_to_str(j.required_os)),
+                sql.text(arch_to_str(j.required_arch)),
+                sql.text(labels_json),
+                sql.int(j.resources.cpu_milli.to_i64()),
+                sql.int(j.resources.mem_mb.to_i64()),
+                sql.int(j.resources.disk_mb.to_i64()),
+                sql.int(if j.is_untrusted_fork { 1 } else { 0 }),
+                sql.text(j.base_branch),
+                sql.text(j.head_scope),
+                sql.text(status_to_str(j.status)),
+                sql.int(j.retry_count.to_i64()),
+                sql.int(j.max_retries.to_i64()),
+            ],
+        )?
+    }
+    for i in 0..c.leases.len() {
+        let l = c.leases[i]
+        let read_json = std.json.encode(l.cache_policy.read_namespaces)
+        let _ = sql.exec(
+            """
+INSERT INTO leases(
+    job_id, spoke_id, generation, guest_os, phase,
+    alloc_cpu_milli, alloc_mem_mb, alloc_disk_mb,
+    strict_vm_isolation, cache_read_ns_json, cache_write_ns
+) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+            [
+                sql.text(l.job_id),
+                sql.text(l.spoke_id),
+                sql.int(l.generation.to_i64()),
+                sql.text(os_to_str(l.guest_os)),
+                sql.text(phase_to_str(l.phase)),
+                sql.int(l.allocated.cpu_milli.to_i64()),
+                sql.int(l.allocated.mem_mb.to_i64()),
+                sql.int(l.allocated.disk_mb.to_i64()),
+                sql.int(if l.strict_vm_isolation { 1 } else { 0 }),
+                sql.text(read_json),
+                sql.text(l.cache_policy.write_namespace),
+            ],
+        )?
+    }
+    let _ = sql.exec(
+        "INSERT INTO hub_meta(k, v) VALUES('next_generation', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        [sql.text("${c.next_generation}")],
+    )?
+}
+
+@derive(sql.Row)
+priv struct SpokeRow {
+    spoke_id: str,
+    host_os: str,
+    arch: str,
+    driver_id: str,
+    supports_strict_vm: i64,
+    labels_json: str,
+    total_cpu_milli: i64,
+    total_mem_mb: i64,
+    total_disk_mb: i64,
+    free_cpu_milli: i64,
+    free_mem_mb: i64,
+    free_disk_mb: i64,
+    max_darwin_vms: i64,
+    online: i64,
+    draining: i64,
+    fenced: i64,
+}
+
+@derive(sql.Row)
+priv struct JobRow {
+    job_id: str,
+    forge_id: str,
+    repo_full_name: str,
+    required_os: str,
+    required_arch: str,
+    required_labels_json: str,
+    req_cpu_milli: i64,
+    req_mem_mb: i64,
+    req_disk_mb: i64,
+    is_untrusted_fork: i64,
+    base_branch: str,
+    head_scope: str,
+    status: str,
+    retry_count: i64,
+    max_retries: i64,
+}
+
+@derive(sql.Row)
+priv struct LeaseRow {
+    job_id: str,
+    spoke_id: str,
+    generation: i64,
+    guest_os: str,
+    phase: str,
+    alloc_cpu_milli: i64,
+    alloc_mem_mb: i64,
+    alloc_disk_mb: i64,
+    strict_vm_isolation: i64,
+    cache_read_ns_json: str,
+    cache_write_ns: str,
+}
+
+@derive(sql.Row)
+priv struct MetaRow {
+    v: str,
+}
+
+/// Zero-split-brain Hub crash recovery:
+/// Reloads persisted Spokes, Jobs, Leases, and `next_generation`, marks all Spokes offline
+/// and all previously live Leases `Reclaiming` until reconnecting Spokes reconcile.
+pub fn load_recovery_state() -> acr_core.ClusterState needs { sql.Db } fails { sql.Error } {
+    let c = acr_core.ClusterState.new()
+    let meta = sql.query_as<MetaRow>("SELECT v FROM hub_meta WHERE k = 'next_generation'", [])?
+    if !meta.is_empty() {
+        let parsed = std.num.parse_u64(meta[0].v) catch {
+            std.Malformed { .. } => 1u64
+            std.Overflow {} => 1u64
+        }
+        if parsed > 0 {
+            c.next_generation = parsed
+        }
+    }
+
+    let srows = sql.query_as<SpokeRow>(
+        """
+SELECT spoke_id, host_os, arch, driver_id, supports_strict_vm, labels_json,
+       total_cpu_milli, total_mem_mb, total_disk_mb,
+       free_cpu_milli, free_mem_mb, free_disk_mb,
+       max_darwin_vms, online, draining, fenced
+FROM spokes ORDER BY spoke_id ASC
+""",
+        [],
+    )?
+    for r in srows {
+        let labels = std.json.decode<Vec<str>>(r.labels_json) catch {
+            std.json.Bad { .. } => []
+        }
+        c.spokes.push(acr_core.SpokeRecord {
+            spoke_id: r.spoke_id.clone(),
+            host_os: str_to_os(r.host_os),
+            arch: str_to_arch(r.arch),
+            driver_id: r.driver_id.clone(),
+            supports_strict_vm: r.supports_strict_vm != 0,
+            labels: move labels,
+            total: acr_core.Resources {
+                cpu_milli: r.total_cpu_milli.to_u64(),
+                mem_mb: r.total_mem_mb.to_u64(),
+                disk_mb: r.total_disk_mb.to_u64(),
+            },
+            free: acr_core.Resources {
+                cpu_milli: r.free_cpu_milli.to_u64(),
+                mem_mb: r.free_mem_mb.to_u64(),
+                disk_mb: r.free_disk_mb.to_u64(),
+            },
+            max_darwin_vms: r.max_darwin_vms.to_u64(),
+            // Crash-recovery safety rule: all recovered Spokes start offline until re-attested!
+            online: false,
+            draining: r.draining != 0,
+            fenced: r.fenced != 0,
+        })
+    }
+
+    let jrows = sql.query_as<JobRow>(
+        """
+SELECT job_id, forge_id, repo_full_name, required_os, required_arch, required_labels_json,
+       req_cpu_milli, req_mem_mb, req_disk_mb, is_untrusted_fork,
+       base_branch, head_scope, status, retry_count, max_retries
+FROM jobs ORDER BY job_id ASC
+""",
+        [],
+    )?
+    for r in jrows {
+        let req_labels = std.json.decode<Vec<str>>(r.required_labels_json) catch {
+            std.json.Bad { .. } => []
+        }
+        c.jobs.push(acr_core.JobRecord {
+            job_id: r.job_id.clone(),
+            forge_id: r.forge_id.clone(),
+            repo_full_name: r.repo_full_name.clone(),
+            required_os: str_to_os(r.required_os),
+            required_arch: str_to_arch(r.required_arch),
+            required_labels: move req_labels,
+            resources: acr_core.Resources {
+                cpu_milli: r.req_cpu_milli.to_u64(),
+                mem_mb: r.req_mem_mb.to_u64(),
+                disk_mb: r.req_disk_mb.to_u64(),
+            },
+            is_untrusted_fork: r.is_untrusted_fork != 0,
+            base_branch: r.base_branch.clone(),
+            head_scope: r.head_scope.clone(),
+            status: str_to_status(r.status),
+            retry_count: r.retry_count.to_u64(),
+            max_retries: r.max_retries.to_u64(),
+        })
+    }
+
+    let lrows = sql.query_as<LeaseRow>(
+        """
+SELECT job_id, spoke_id, generation, guest_os, phase,
+       alloc_cpu_milli, alloc_mem_mb, alloc_disk_mb,
+       strict_vm_isolation, cache_read_ns_json, cache_write_ns
+FROM leases ORDER BY generation ASC
+""",
+        [],
+    )?
+    for r in lrows {
+        let read_ns = std.json.decode<Vec<str>>(r.cache_read_ns_json) catch {
+            std.json.Bad { .. } => []
+        }
+        // Zero-split-brain rule: every recovered lease transitions to `Reclaiming`!
+        let _ = r.phase
+        c.leases.push(acr_core.LeaseRecord {
+            job_id: r.job_id.clone(),
+            spoke_id: r.spoke_id.clone(),
+            generation: r.generation.to_u64(),
+            guest_os: str_to_os(r.guest_os),
+            phase: .Reclaiming,
+            allocated: acr_core.Resources {
+                cpu_milli: r.alloc_cpu_milli.to_u64(),
+                mem_mb: r.alloc_mem_mb.to_u64(),
+                disk_mb: r.alloc_disk_mb.to_u64(),
+            },
+            strict_vm_isolation: r.strict_vm_isolation != 0,
+            cache_policy: acr_core.CachePolicy {
+                read_namespaces: move read_ns,
+                write_namespace: r.cache_write_ns.clone(),
+            },
+        })
+    }
+
+    c
+}
+
+/// Spoke local crash-ledger entry written durably BEFORE booting any sandbox.
+@derive(Eq, Show, sql.Row)
+pub struct LedgerEntry {
+    pub job_id: str,
+    pub generation: i64,
+    pub driver_id: str,
+    pub instance_id: str,
+    pub socket_path: str,
+    pub ephemeral_disk_path: str,
+}
+
+pub fn ledger_record_boot(entry: LedgerEntry) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        """
+INSERT INTO spoke_ledger(job_id, generation, driver_id, instance_id, socket_path, ephemeral_disk_path)
+VALUES(?, ?, ?, ?, ?, ?)
+ON CONFLICT(job_id) DO UPDATE SET
+    generation = excluded.generation,
+    driver_id = excluded.driver_id,
+    instance_id = excluded.instance_id,
+    socket_path = excluded.socket_path,
+    ephemeral_disk_path = excluded.ephemeral_disk_path
+""",
+        [
+            sql.text(entry.job_id),
+            sql.int(entry.generation),
+            sql.text(entry.driver_id),
+            sql.text(entry.instance_id),
+            sql.text(entry.socket_path),
+            sql.text(entry.ephemeral_disk_path),
+        ],
+    )?
+}
+
+pub fn ledger_remove(job_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM spoke_ledger WHERE job_id = ?", [sql.text(job_id)])?
+}
+
+pub fn ledger_list() -> Vec<LedgerEntry> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<LedgerEntry>(
+        "SELECT job_id, generation, driver_id, instance_id, socket_path, ephemeral_disk_path FROM spoke_ledger ORDER BY generation ASC",
+        [],
+    )?
+}
+
+@derive(sql.Row, Copy)
+pub struct CountRow {
+    pub n: i64,
+}
+
+pub fn count_events() -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<CountRow>("SELECT COUNT(*) AS n FROM fsm_events", [])?
+    if rows.is_empty() { 0 } else { rows[0].n }
+}
+
+pub fn count_spokes() -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<CountRow>("SELECT COUNT(*) AS n FROM spokes", [])?
+    if rows.is_empty() { 0 } else { rows[0].n }
+}

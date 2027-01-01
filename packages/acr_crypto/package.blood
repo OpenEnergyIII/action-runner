@@ -1,0 +1,16 @@
+/// Cryptographic primitives, domain-separated token signing/verification, key rotation, and attestation.
+/// Backend-agnostic (`needs { crypto.Crypto }`) with zero FFI; production provides `crypto.awslc`
+/// while unit tests provide `crypto.Unaudited`.
+Package {
+    name: "acr_crypto"
+    src: "."
+    caps: [.Random]
+    test_caps: [.Random]
+    deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "crypto", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

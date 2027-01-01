@@ -1,0 +1,624 @@
+namespace acr_core
+
+/// Deterministic Sans-I/O cluster state machine owned by the single-writer HubReactor.
+pub struct ClusterState {
+    pub spokes: Vec<SpokeRecord>,
+    pub jobs: Vec<JobRecord>,
+    pub leases: Vec<LeaseRecord>,
+    pub next_generation: u64,
+}
+
+pub fn ClusterState.new() -> ClusterState {
+    ClusterState {
+        spokes: [],
+        jobs: [],
+        leases: [],
+        next_generation: 1,
+    }
+}
+
+priv fn find_spoke_idx(spokes: [SpokeRecord], spoke_id: str) -> Option<u64> {
+    for i in 0..spokes.len() {
+        if spokes[i].spoke_id == spoke_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_job_idx(jobs: [JobRecord], job_id: str) -> Option<u64> {
+    for i in 0..jobs.len() {
+        if jobs[i].job_id == job_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_lease_idx(leases: [LeaseRecord], job_id: str) -> Option<u64> {
+    for i in 0..leases.len() {
+        if leases[i].job_id == job_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ClusterState.active_darwin_leases(c: ClusterState, spoke_id: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..c.leases.len() {
+        if c.leases[i].spoke_id == spoke_id && c.leases[i].guest_os == .Darwin {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn ClusterState.allocated_on_spoke(c: ClusterState, spoke_id: str) -> Resources {
+    let used = Resources.zero()
+    for i in 0..c.leases.len() {
+        if c.leases[i].spoke_id == spoke_id {
+            used = Resources.add(used, c.leases[i].allocated)
+        }
+    }
+    used
+}
+
+/// Registers a new Spoke or safely updates an existing Spoke's capacity without overwriting
+/// active lease allocations (fixes v1 RegisterSpoke budget bug).
+pub fn ClusterState.register_or_update_spoke(
+    mut c: ClusterState,
+    move spoke: SpokeRecord,
+) -> Vec<SchedulerEffect> {
+    let capped_darwin: u64 = match spoke.host_os {
+        .Darwin => if spoke.max_darwin_vms > APPLE_MAX_DARWIN_VMS { APPLE_MAX_DARWIN_VMS } else { spoke.max_darwin_vms }
+        .Linux => 0
+    }
+    let idx_opt = find_spoke_idx(c.spokes.view_of(), spoke.spoke_id)
+    if idx_opt is .Some(idx) {
+        let used = c.allocated_on_spoke(spoke.spoke_id)
+        if !Resources.fits(spoke.total, used) {
+            return [.RejectCapacityUpdate {
+                spoke_id: spoke.spoke_id.clone(),
+                reason: "new capacity smaller than currently allocated leases",
+            }]
+        }
+        let free = Resources.sub(spoke.total, used)
+        let updated = SpokeRecord {
+            spoke_id: spoke.spoke_id,
+            host_os: spoke.host_os,
+            arch: spoke.arch,
+            driver_id: spoke.driver_id,
+            supports_strict_vm: spoke.supports_strict_vm,
+            labels: spoke.labels,
+            total: spoke.total,
+            free: free,
+            max_darwin_vms: capped_darwin,
+            online: true,
+            draining: c.spokes[idx].draining,
+            fenced: false,
+        }
+        let _ = c.spokes.replace(idx, move updated) catch { NotFound {} => return [] }
+        []
+    } else {
+        let initial = SpokeRecord {
+            spoke_id: spoke.spoke_id,
+            host_os: spoke.host_os,
+            arch: spoke.arch,
+            driver_id: spoke.driver_id,
+            supports_strict_vm: spoke.supports_strict_vm,
+            labels: spoke.labels,
+            total: spoke.total,
+            free: spoke.total,
+            max_darwin_vms: capped_darwin,
+            online: true,
+            draining: false,
+            fenced: false,
+        }
+        c.spokes.push(move initial)
+        []
+    }
+}
+
+/// Enqueues a new CI job idempotently (ignores duplicate job_id).
+pub fn ClusterState.enqueue_job(mut c: ClusterState, move job: JobRecord) -> bool {
+    if find_job_idx(c.jobs.view_of(), job.job_id).is_some() {
+        return false
+    }
+    let queued = JobRecord {
+        job_id: job.job_id,
+        forge_id: job.forge_id,
+        repo_full_name: job.repo_full_name,
+        required_os: job.required_os,
+        required_arch: job.required_arch,
+        required_labels: job.required_labels,
+        resources: job.resources,
+        is_untrusted_fork: job.is_untrusted_fork,
+        base_branch: job.base_branch,
+        head_scope: job.head_scope,
+        status: .Queued,
+        retry_count: 0,
+        max_retries: job.max_retries,
+    }
+    c.jobs.push(move queued)
+    true
+}
+
+/// Checks hard scheduling eligibility invariants for `(job_idx, spoke_idx)`.
+pub fn ClusterState.can_schedule(c: ClusterState, job_idx: u64, spoke_idx: u64) -> bool {
+    let job = c.jobs[job_idx]
+    let spoke = c.spokes[spoke_idx]
+    if job.status != .Queued {
+        return false
+    }
+    if find_lease_idx(c.leases.view_of(), job.job_id).is_some() {
+        return false
+    }
+    if !spoke.online || spoke.draining || spoke.fenced {
+        return false
+    }
+    if !os_compatible(job.required_os, spoke.host_os) {
+        return false
+    }
+    if !arch_compatible(job.required_arch, spoke.arch) {
+        return false
+    }
+    if job.is_untrusted_fork && !spoke.supports_strict_vm {
+        return false
+    }
+    if !labels_subset(job.required_labels.view_of(), spoke.labels.view_of()) {
+        return false
+    }
+    if !Resources.fits(spoke.free, job.resources) {
+        return false
+    }
+    if job.required_os == .Darwin {
+        if c.active_darwin_leases(spoke.spoke_id) >= spoke.max_darwin_vms {
+            return false
+        }
+    }
+    true
+}
+
+/// Deterministic tie-breaker:
+/// 1. Prefer non-Darwin hosts for Linux jobs (preserve scarce Apple Silicon macOS slots).
+/// 2. Best-fit minimum remaining RAM after allocation.
+/// 3. Lexicographical `spoke_id` for 100% deterministic replayability.
+priv fn is_better_candidate(c: ClusterState, job_idx: u64, cand_idx: u64, best_idx: u64) -> bool {
+    let req_os = c.jobs[job_idx].required_os
+    let cand = c.spokes[cand_idx]
+    let best = c.spokes[best_idx]
+    if req_os == .Linux {
+        let cand_is_darwin = cand.host_os == .Darwin
+        let best_is_darwin = best.host_os == .Darwin
+        if cand_is_darwin != best_is_darwin {
+            return !cand_is_darwin
+        }
+    }
+    if cand.free.mem_mb != best.free.mem_mb {
+        return cand.free.mem_mb < best.free.mem_mb
+    }
+    cand.spoke_id < best.spoke_id
+}
+
+/// Atomically schedules AT MOST ONE queued job onto its best-fit Spoke.
+/// Enters `LeasePhase.Minting` and emits `RequestForgeJit`.
+pub fn ClusterState.assign_one(mut c: ClusterState) -> Vec<SchedulerEffect> {
+    for ji in 0..c.jobs.len() {
+        if c.jobs[ji].status != .Queued {
+            continue
+        }
+        let best_opt: Option<u64> = .None
+        for si in 0..c.spokes.len() {
+            if !c.can_schedule(ji, si) {
+                continue
+            }
+            if best_opt is .Some(prev_si) {
+                if is_better_candidate(c, ji, si, prev_si) {
+                    best_opt = .Some(si)
+                }
+            } else {
+                best_opt = .Some(si)
+            }
+        }
+        if best_opt is .Some(si) {
+            let gen = c.next_generation
+            c.next_generation += 1
+            let req = c.jobs[ji].resources
+            let job_id = c.jobs[ji].job_id.clone()
+            let spoke_id = c.spokes[si].spoke_id.clone()
+            let guest_os = c.jobs[ji].required_os
+            let strict_vm = c.jobs[ji].is_untrusted_fork || c.spokes[si].supports_strict_vm
+            let cache_pol = derive_cache_policy(
+                c.jobs[ji].repo_full_name,
+                c.jobs[ji].base_branch,
+                c.jobs[ji].head_scope,
+                c.jobs[ji].is_untrusted_fork,
+            )
+            c.spokes[si].free = Resources.sub(c.spokes[si].free, req)
+            c.jobs[ji].status = .Leased
+            c.leases.push(LeaseRecord {
+                job_id: job_id.clone(),
+                spoke_id: spoke_id.clone(),
+                generation: gen,
+                guest_os: guest_os,
+                phase: .Minting,
+                allocated: req,
+                strict_vm_isolation: strict_vm,
+                cache_policy: move cache_pol,
+            })
+            return [.RequestForgeJit {
+                job_id: job_id,
+                spoke_id: spoke_id,
+                generation: gen,
+            }]
+        }
+    }
+    []
+}
+
+/// Transition `Minting -> PendingAck` once Forge returns ephemeral JIT credentials.
+pub fn ClusterState.forge_jit_minted(
+    mut c: ClusterState,
+    job_id: str,
+    generation: u64,
+) -> Vec<SchedulerEffect> {
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    let .Some(li) = li_opt else { return [] }
+    if c.leases[li].generation != generation || c.leases[li].phase != .Minting {
+        return []
+    }
+    let si_opt = find_spoke_idx(c.spokes.view_of(), c.leases[li].spoke_id)
+    let .Some(si) = si_opt else { return [] }
+    if !c.spokes[si].online {
+        return []
+    }
+    c.leases[li].phase = .PendingAck
+    [.DispatchLease {
+        job_id: c.leases[li].job_id.clone(),
+        spoke_id: c.leases[li].spoke_id.clone(),
+        generation: generation,
+        strict_vm: c.leases[li].strict_vm_isolation,
+    }]
+}
+
+priv fn remove_lease_and_refund(mut c: ClusterState, li: u64) {
+    if li >= c.leases.len() {
+        return
+    }
+    let last_idx = c.leases.len() - 1
+    let spoke_id = c.leases[li].spoke_id.clone()
+    let allocated = c.leases[li].allocated
+    if li != last_idx {
+        let tail = c.leases.pop() catch { NotFound {} => return }
+        let _ = c.leases.replace(li, move tail) catch { NotFound {} => return }
+    } else {
+        let _ = c.leases.pop() catch { NotFound {} => return }
+    }
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    if si_opt is .Some(si) {
+        c.spokes[si].free = Resources.add(c.spokes[si].free, allocated)
+    }
+}
+
+/// Clean rollback when Forge JIT minting fails prior to Spoke dispatch.
+pub fn ClusterState.forge_jit_mint_failed(
+    mut c: ClusterState,
+    job_id: str,
+    generation: u64,
+) -> bool {
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    let .Some(li) = li_opt else { return false }
+    if c.leases[li].generation != generation || c.leases[li].phase != .Minting {
+        return false
+    }
+    let _ = remove_lease_and_refund(mut c, li)
+    let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
+    if ji_opt is .Some(ji) {
+        if c.jobs[ji].status == .Leased {
+            c.jobs[ji].retry_count += 1
+            if c.jobs[ji].retry_count > c.jobs[ji].max_retries {
+                c.jobs[ji].status = .Failed
+            } else {
+                c.jobs[ji].status = .Queued
+            }
+        }
+    }
+    true
+}
+
+/// Transition `PendingAck -> Active` when Spoke confirms sandbox boot.
+pub fn ClusterState.ack_lease_start(
+    mut c: ClusterState,
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+) -> bool {
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    let .Some(li) = li_opt else { return false }
+    if c.leases[li].spoke_id != spoke_id
+        || c.leases[li].generation != generation
+        || c.leases[li].phase != .PendingAck
+    {
+        return false
+    }
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return false }
+    if !c.spokes[si].online || c.spokes[si].fenced {
+        return false
+    }
+    let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
+    let .Some(ji) = ji_opt else { return false }
+    if c.jobs[ji].status != .Leased {
+        return false
+    }
+    c.leases[li].phase = .Active
+    c.jobs[ji].status = .Running
+    true
+}
+
+/// Clean rollback when Spoke fails pre-boot (image check or hypervisor error before launch).
+pub fn ClusterState.lease_boot_failed(
+    mut c: ClusterState,
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+) -> bool {
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    let .Some(li) = li_opt else { return false }
+    if c.leases[li].spoke_id != spoke_id
+        || c.leases[li].generation != generation
+        || c.leases[li].phase != .PendingAck
+    {
+        return false
+    }
+    let _ = remove_lease_and_refund(mut c, li)
+    let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
+    if ji_opt is .Some(ji) {
+        if c.jobs[ji].status == .Leased {
+            c.jobs[ji].retry_count += 1
+            if c.jobs[ji].retry_count > c.jobs[ji].max_retries {
+                c.jobs[ji].status = .Failed
+            } else {
+                c.jobs[ji].status = .Queued
+            }
+        }
+    }
+    true
+}
+
+/// Normal job completion after Spoke has destroyed the ephemeral sandbox.
+pub fn ClusterState.complete_job(
+    mut c: ClusterState,
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+) -> bool {
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    let .Some(li) = li_opt else { return false }
+    if c.leases[li].spoke_id != spoke_id
+        || c.leases[li].generation != generation
+        || c.leases[li].phase != .Active
+    {
+        return false
+    }
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return false }
+    if !c.spokes[si].online {
+        return false
+    }
+    let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
+    let .Some(ji) = ji_opt else { return false }
+    if c.jobs[ji].status != .Running {
+        return false
+    }
+    let _ = remove_lease_and_refund(mut c, li)
+    c.jobs[ji].status = .Done
+    true
+}
+
+/// Cancels a non-terminal job and transitions any active lease to `Reclaiming`.
+pub fn ClusterState.cancel_job(mut c: ClusterState, job_id: str) -> Vec<SchedulerEffect> {
+    let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
+    let .Some(ji) = ji_opt else { return [] }
+    let st = c.jobs[ji].status
+    if st != .Queued && st != .Leased && st != .Running {
+        return []
+    }
+    c.jobs[ji].status = .Cancelled
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    if li_opt is .Some(li) {
+        c.leases[li].phase = .Reclaiming
+        return [.SendTeardown {
+            job_id: c.leases[li].job_id.clone(),
+            spoke_id: c.leases[li].spoke_id.clone(),
+            generation: c.leases[li].generation,
+        }]
+    }
+    []
+}
+
+pub fn ClusterState.set_spoke_drain(mut c: ClusterState, spoke_id: str, draining: bool) -> bool {
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return false }
+    c.spokes[si].draining = draining
+    true
+}
+
+/// Marks a Spoke offline on heartbeat timeout (15s) and fences all its leases to `Reclaiming`
+/// WITHOUT freeing budgets or re-queuing jobs yet.
+pub fn ClusterState.spoke_disconnect(mut c: ClusterState, spoke_id: str) -> bool {
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return false }
+    if !c.spokes[si].online {
+        return false
+    }
+    c.spokes[si].online = false
+    for i in 0..c.leases.len() {
+        if c.leases[i].spoke_id == spoke_id {
+            c.leases[i].phase = .Reclaiming
+        }
+    }
+    true
+}
+
+/// Marks an offline Spoke as having passed the `T_spoke_self_fence` (30s) safety horizon.
+pub fn ClusterState.mark_spoke_fenced(mut c: ClusterState, spoke_id: str) -> bool {
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return false }
+    if c.spokes[si].online || c.spokes[si].fenced {
+        return false
+    }
+    c.spokes[si].fenced = true
+    true
+}
+
+/// Reconnects an offline Spoke and emits `SendTeardown` for all its `Reclaiming` leases.
+pub fn ClusterState.spoke_reconnect(mut c: ClusterState, spoke_id: str) -> Vec<SchedulerEffect> {
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return [] }
+    if c.spokes[si].online {
+        return []
+    }
+    c.spokes[si].online = true
+    c.spokes[si].fenced = false
+    let effects: Vec<SchedulerEffect> = []
+    for i in 0..c.leases.len() {
+        if c.leases[i].spoke_id == spoke_id && c.leases[i].phase == .Reclaiming {
+            effects.push(.SendTeardown {
+                job_id: c.leases[i].job_id.clone(),
+                spoke_id: spoke_id.clone(),
+                generation: c.leases[i].generation,
+            })
+        }
+    }
+    effects
+}
+
+/// Normal confirmed teardown from an online Spoke.
+pub fn ClusterState.reclaim_lease(
+    mut c: ClusterState,
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+) -> bool {
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    let .Some(li) = li_opt else { return false }
+    if c.leases[li].spoke_id != spoke_id
+        || c.leases[li].generation != generation
+        || c.leases[li].phase != .Reclaiming
+    {
+        return false
+    }
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return false }
+    if !c.spokes[si].online {
+        return false
+    }
+    let _ = remove_lease_and_refund(mut c, li)
+    let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
+    if ji_opt is .Some(ji) {
+        if c.jobs[ji].status == .Leased || c.jobs[ji].status == .Running {
+            c.jobs[ji].status = .Queued
+        }
+    }
+    true
+}
+
+/// Force-reclaims a `Reclaiming` lease after `T_hub_force_reclaim` (45s) once `spoke.fenced == true`.
+pub fn ClusterState.force_reclaim_fenced_lease(
+    mut c: ClusterState,
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+) -> bool {
+    let li_opt = find_lease_idx(c.leases.view_of(), job_id)
+    let .Some(li) = li_opt else { return false }
+    if c.leases[li].spoke_id != spoke_id
+        || c.leases[li].generation != generation
+        || c.leases[li].phase != .Reclaiming
+    {
+        return false
+    }
+    let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
+    let .Some(si) = si_opt else { return false }
+    if c.spokes[si].online || !c.spokes[si].fenced {
+        return false
+    }
+    let _ = remove_lease_and_refund(mut c, li)
+    let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
+    if ji_opt is .Some(ji) {
+        if c.jobs[ji].status == .Leased || c.jobs[ji].status == .Running {
+            c.jobs[ji].status = .Queued
+        }
+    }
+    true
+}
+
+/// Checks all formal safety invariants on `ClusterState` in O(spokes + leases + jobs).
+pub fn ClusterState.check_invariants(c: ClusterState) -> Vec<InvariantViolation> {
+    let out: Vec<InvariantViolation> = []
+
+    // 1. BudgetConservation & AppleDarwinSlaLimit per Spoke
+    for si in 0..c.spokes.len() {
+        let s = c.spokes[si]
+        let used = c.allocated_on_spoke(s.spoke_id)
+        let sum = Resources.add(s.free, used)
+        if sum != s.total {
+            out.push(InvariantViolation {
+                name: "BudgetConservation",
+                detail: "spoke ${s.spoke_id} free+used != total",
+            })
+        }
+        let darwin_n = c.active_darwin_leases(s.spoke_id)
+        if s.host_os == .Darwin {
+            if darwin_n > APPLE_MAX_DARWIN_VMS || s.max_darwin_vms > APPLE_MAX_DARWIN_VMS {
+                out.push(InvariantViolation {
+                    name: "AppleDarwinSlaLimit",
+                    detail: "darwin spoke ${s.spoke_id} exceeded 2 Darwin VMs",
+                })
+            }
+        } else if darwin_n > 0 {
+            out.push(InvariantViolation {
+                name: "AppleDarwinSlaLimit",
+                detail: "non-darwin spoke ${s.spoke_id} holds Darwin lease",
+            })
+        }
+    }
+
+    // 2. AtMostOneLeasePerJob, UntrustedForkHardwareIsolation, NoActiveLeaseForTerminalJob
+    for i in 0..c.leases.len() {
+        let l = c.leases[i]
+        for j in (i + 1)..c.leases.len() {
+            if c.leases[j].job_id == l.job_id {
+                out.push(InvariantViolation {
+                    name: "AtMostOneLeasePerJob",
+                    detail: "duplicate lease for job ${l.job_id}",
+                })
+            }
+        }
+        if find_job_idx(c.jobs.view_of(), l.job_id) is .Some(ji) {
+            let job = c.jobs[ji]
+            if (job.status == .Done || job.status == .Cancelled || job.status == .Failed)
+                && l.phase != .Reclaiming
+            {
+                out.push(InvariantViolation {
+                    name: "NoActiveLeaseForTerminalJob",
+                    detail: "terminal job ${l.job_id} has non-Reclaiming lease",
+                })
+            }
+            if job.is_untrusted_fork {
+                if find_spoke_idx(c.spokes.view_of(), l.spoke_id) is .Some(si) {
+                    if !c.spokes[si].supports_strict_vm {
+                        out.push(InvariantViolation {
+                            name: "UntrustedForkHardwareIsolation",
+                            detail: "fork job ${l.job_id} leased to non-VM spoke ${l.spoke_id}",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}

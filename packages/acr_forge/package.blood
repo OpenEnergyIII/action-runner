@@ -1,0 +1,11 @@
+/// Outbound-only GitHub Actions Runner Scale Sets and Forgejo/Gitea adapter layer.
+Package {
+    name: "acr_forge"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

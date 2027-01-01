@@ -1,0 +1,11 @@
+/// Canonical declarative configuration (`acr.toml`) parser, validator, and network presets.
+Package {
+    name: "acr_config"
+    src: "."
+    caps: [.Env, .Fs]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

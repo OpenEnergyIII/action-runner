@@ -1,0 +1,5 @@
+# Intentionally malformed TOML syntax for negative parser tests
+[node
+mode = "solo"
+cluster_id = "unterminated
+heartbeat_interval_secs = [1, 2

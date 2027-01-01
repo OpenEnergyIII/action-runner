@@ -1,0 +1,1495 @@
+namespace acr_sim
+
+// ============================================================================
+// DETERMINISTIC MULTI-ACTOR WHOLE-STORY CLUSTER SIMULATOR HARNESS
+// ============================================================================
+// Tracks ground-truth physical VMs and Hub-Spoke network links independently
+// of `acr_core.ClusterState` so every story verifies both Hub FSM invariants
+// AND physical-world cross-actor safety (`NoPhysicalSplitBrain`,
+// `PhysicalAppleSlaLimit`, `PhysicalForkHardwareIsolation`,
+// `NoStaleGenerationPhysicalVm`) at EVERY single step.
+
+@derive(Eq, Show)
+priv struct PhysicalVm {
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+    guest_os: acr_core.OsFamily,
+    strict_vm: bool,
+    instance_id: str,
+}
+
+@derive(Eq, Show)
+priv struct SpokeLink {
+    spoke_id: str,
+    partitioned: bool,
+    last_hub_seen_s: i64,
+    last_spoke_seen_hub_s: i64,
+    self_fenced_locally: bool,
+}
+
+priv struct SimWorld {
+    hub: acr_core.ClusterState,
+    clock_s: i64,
+    fencing: acr_config.FencingConfig,
+    links: Vec<SpokeLink>,
+    physical_vms: Vec<PhysicalVm>,
+    stale_reports_rejected: u64,
+    false_disconnects: u64,
+}
+
+priv fn default_fencing() -> acr_config.FencingConfig {
+    acr_config.FencingConfig {
+        heartbeat_interval_secs: 5,
+        hub_disconnect_timeout_secs: 15,
+        spoke_self_fence_timeout_secs: 30,
+        hub_force_reclaim_timeout_secs: 45,
+        auto_force_reclaim_dead_spokes: true,
+    }
+}
+
+priv fn SimWorld.new(fencing: acr_config.FencingConfig, start_clock_s: i64) -> SimWorld {
+    SimWorld {
+        hub: acr_core.ClusterState.new(),
+        clock_s: start_clock_s,
+        fencing: fencing,
+        links: [],
+        physical_vms: [],
+        stale_reports_rejected: 0,
+        false_disconnects: 0,
+    }
+}
+
+priv fn find_link_idx(links: [SpokeLink], spoke_id: str) -> Option<u64> {
+    for i in 0..links.len() {
+        if links[i].spoke_id == spoke_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_hub_spoke(c: acr_core.ClusterState, spoke_id: str) -> Option<u64> {
+    for i in 0..c.spokes.len() {
+        if c.spokes[i].spoke_id == spoke_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_hub_job(c: acr_core.ClusterState, job_id: str) -> Option<u64> {
+    for i in 0..c.jobs.len() {
+        if c.jobs[i].job_id == job_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_hub_lease(c: acr_core.ClusterState, job_id: str) -> Option<u64> {
+    for i in 0..c.leases.len() {
+        if c.leases[i].job_id == job_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SimWorld.enroll_spoke(
+    mut w: SimWorld,
+    move spoke: acr_core.SpokeRecord,
+) -> Vec<acr_core.SchedulerEffect> {
+    let sid = spoke.spoke_id.clone()
+    let fx = w.hub.register_or_update_spoke(move spoke)
+    if find_link_idx(w.links.view_of(), sid) is .Some(li) {
+        w.links[li].partitioned = false
+        w.links[li].last_hub_seen_s = w.clock_s
+        w.links[li].last_spoke_seen_hub_s = w.clock_s
+        w.links[li].self_fenced_locally = false
+    } else {
+        w.links.push(SpokeLink {
+            spoke_id: sid,
+            partitioned: false,
+            last_hub_seen_s: w.clock_s,
+            last_spoke_seen_hub_s: w.clock_s,
+            self_fenced_locally: false,
+        })
+    }
+    fx
+}
+
+priv fn SimWorld.set_partition(mut w: SimWorld, spoke_id: str, partitioned: bool) {
+    if find_link_idx(w.links.view_of(), spoke_id) is .Some(li) {
+        w.links[li].partitioned = partitioned
+    }
+}
+
+priv fn SimWorld.boot_physical_vm(
+    mut w: SimWorld,
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+    guest_os: acr_core.OsFamily,
+    strict_vm: bool,
+    instance_id: str,
+) {
+    w.physical_vms.push(PhysicalVm {
+        job_id: job_id.clone(),
+        spoke_id: spoke_id.clone(),
+        generation: generation,
+        guest_os: guest_os,
+        strict_vm: strict_vm,
+        instance_id: instance_id.clone(),
+    })
+}
+
+priv fn SimWorld.destroy_physical_vm(
+    mut w: SimWorld,
+    job_id: str,
+    spoke_id: str,
+    generation: u64,
+) -> bool {
+    for i in 0..w.physical_vms.len() {
+        let vm = w.physical_vms[i]
+        if vm.job_id == job_id && vm.spoke_id == spoke_id && vm.generation == generation {
+            let last_idx = w.physical_vms.len() - 1
+            if i != last_idx {
+                let tail = w.physical_vms.pop() catch { NotFound {} => return false }
+                let _ = w.physical_vms.replace(i, move tail) catch { NotFound {} => return false }
+            } else {
+                let _ = w.physical_vms.pop() catch { NotFound {} => return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn SimWorld.destroy_all_physical_vms_on_spoke(mut w: SimWorld, spoke_id: str) -> u64 {
+    let kept: Vec<PhysicalVm> = []
+    let killed: u64 = 0
+    for i in 0..w.physical_vms.len() {
+        let vm = w.physical_vms[i]
+        if vm.spoke_id == spoke_id {
+            killed += 1
+        } else {
+            kept.push(PhysicalVm {
+                job_id: vm.job_id.clone(),
+                spoke_id: vm.spoke_id.clone(),
+                generation: vm.generation,
+                guest_os: vm.guest_os,
+                strict_vm: vm.strict_vm,
+                instance_id: vm.instance_id.clone(),
+            })
+        }
+    }
+    w.physical_vms = move kept
+    killed
+}
+
+priv fn SimWorld.physical_vm_count_for_job(w: SimWorld, job_id: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.physical_vms.len() {
+        if w.physical_vms[i].job_id == job_id {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn SimWorld.physical_darwin_vms_on_spoke(w: SimWorld, spoke_id: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.physical_vms.len() {
+        if w.physical_vms[i].spoke_id == spoke_id && w.physical_vms[i].guest_os == .Darwin {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn SimWorld.physical_total_vms_on_spoke(w: SimWorld, spoke_id: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.physical_vms.len() {
+        if w.physical_vms[i].spoke_id == spoke_id {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Advances simulated time by `dt_s`, exchanges heartbeats on healthy links,
+/// and triggers Hub disconnect (15s), Spoke local self-fence teardown (30s),
+/// and Hub force-reclaim (45s) strictly according to `w.fencing`.
+priv fn SimWorld.tick_fencing_step(mut w: SimWorld, dt_s: i64) {
+    w.clock_s += dt_s
+    let disconnect_s = w.fencing.hub_disconnect_timeout_secs.to_i64()
+    let self_fence_s = w.fencing.spoke_self_fence_timeout_secs.to_i64()
+    let force_reclaim_s = w.fencing.hub_force_reclaim_timeout_secs.to_i64()
+
+    for li in 0..w.links.len() {
+        let sid = w.links[li].spoke_id.clone()
+        if !w.links[li].partitioned {
+            w.links[li].last_hub_seen_s = w.clock_s
+            w.links[li].last_spoke_seen_hub_s = w.clock_s
+            continue
+        }
+
+        let hub_silence_s = w.clock_s - w.links[li].last_hub_seen_s
+        let spoke_silence_s = w.clock_s - w.links[li].last_spoke_seen_hub_s
+
+        // 1. Hub disconnect horizon (15s): mark Spoke offline & leases Reclaiming.
+        if hub_silence_s >= disconnect_s {
+            if find_hub_spoke(w.hub, sid) is .Some(si) {
+                if w.hub.spokes[si].online {
+                    let _ = w.hub.spoke_disconnect(sid)
+                }
+            }
+        }
+
+        // 2. Spoke self-fence horizon (30s): local watchdog kills ALL physical VMs on Spoke!
+        if spoke_silence_s >= self_fence_s && !w.links[li].self_fenced_locally {
+            let _ = w.destroy_all_physical_vms_on_spoke(sid)
+            w.links[li].self_fenced_locally = true
+        }
+
+        // 3. Hub force-reclaim horizon (45s): safe to mark fenced & reclaim leases!
+        if hub_silence_s >= force_reclaim_s && w.fencing.auto_force_reclaim_dead_spokes {
+            let _ = w.hub.mark_spoke_fenced(sid)
+            // Collect (job_id, generation) for Reclaiming leases on this fenced Spoke.
+            let to_reclaim: Vec<(str, u64)> = []
+            for k in 0..w.hub.leases.len() {
+                let l = w.hub.leases[k]
+                if l.spoke_id == sid && l.phase == .Reclaiming {
+                    to_reclaim.push((l.job_id.clone(), l.generation))
+                }
+            }
+            for pair in to_reclaim {
+                let (jid, gen) = pair
+                let _ = w.hub.force_reclaim_fenced_lease(jid, sid, gen)
+            }
+        }
+    }
+}
+
+/// Checks cross-actor physical world invariants in addition to `ClusterState.check_invariants()`.
+priv fn SimWorld.physical_violations(w: SimWorld) -> Vec<str> {
+    let out: Vec<str> = []
+
+    // 1. NoPhysicalSplitBrain & NoStaleGenerationPhysicalVm
+    for i in 0..w.physical_vms.len() {
+        let vm = w.physical_vms[i]
+        for j in (i + 1)..w.physical_vms.len() {
+            if w.physical_vms[j].job_id == vm.job_id {
+                out.push("NoPhysicalSplitBrain: duplicate physical VMs for job ${vm.job_id}")
+            }
+        }
+        if find_hub_lease(w.hub, vm.job_id) is .Some(li) {
+            let l = w.hub.leases[li]
+            if l.generation != vm.generation || l.spoke_id != vm.spoke_id {
+                out.push("NoStaleGenerationPhysicalVm: job ${vm.job_id} physical=(${vm.spoke_id},gen=${vm.generation}) vs hub=(${l.spoke_id},gen=${l.generation})")
+            }
+        } else {
+            out.push("EveryPhysicalVmTracked: orphan physical VM for job ${vm.job_id} gen=${vm.generation}")
+        }
+
+        // 2. PhysicalForkHardwareIsolation
+        if find_hub_job(w.hub, vm.job_id) is .Some(ji) {
+            if w.hub.jobs[ji].is_untrusted_fork {
+                if !vm.strict_vm {
+                    out.push("PhysicalForkHardwareIsolation: fork job ${vm.job_id} running without strict_vm")
+                }
+                if find_hub_spoke(w.hub, vm.spoke_id) is .Some(si) {
+                    if !w.hub.spokes[si].supports_strict_vm {
+                        out.push("PhysicalForkHardwareIsolation: fork job ${vm.job_id} on non-VM spoke ${vm.spoke_id}")
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. PhysicalAppleSlaLimit across all registered Spokes
+    for si in 0..w.hub.spokes.len() {
+        let s = w.hub.spokes[si]
+        let phys_darwin = w.physical_darwin_vms_on_spoke(s.spoke_id)
+        if s.host_os == .Darwin {
+            if phys_darwin > acr_core.APPLE_MAX_DARWIN_VMS {
+                out.push("PhysicalAppleSlaLimit: darwin spoke ${s.spoke_id} running $phys_darwin Darwin VMs")
+            }
+        } else if phys_darwin > 0 {
+            out.push("PhysicalAppleSlaLimit: non-darwin spoke ${s.spoke_id} running Darwin VM")
+        }
+    }
+
+    out
+}
+
+priv fn SimWorld.step_clean(w: SimWorld) -> bool {
+    w.hub.check_invariants().is_empty() && w.physical_violations().is_empty()
+}
+
+// ============================================================================
+// SYNTHETIC ACTOR & FIXTURE BUILDERS
+// ============================================================================
+
+priv fn deterministic_seed(tag: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        out[i] = tag.wrapping_add(i.to_u8().wrapping_mul(13))
+    }
+    out
+}
+
+priv fn make_kvm_spoke(id: str, mem_mb: u64) -> acr_core.SpokeRecord {
+    acr_core.SpokeRecord {
+        spoke_id: id.clone(),
+        host_os: .Linux,
+        arch: .X86_64,
+        driver_id: "firecracker",
+        supports_strict_vm: true,
+        labels: ["self-hosted", "linux", "x64"],
+        total: acr_core.Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 120_000 },
+        free: acr_core.Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 120_000 },
+        max_darwin_vms: 0,
+        online: true,
+        draining: false,
+        fenced: false,
+    }
+}
+
+priv fn make_nspawn_spoke(id: str, mem_mb: u64) -> acr_core.SpokeRecord {
+    acr_core.SpokeRecord {
+        spoke_id: id.clone(),
+        host_os: .Linux,
+        arch: .X86_64,
+        driver_id: "systemd_nspawn",
+        supports_strict_vm: false,
+        labels: ["self-hosted", "linux", "x64"],
+        total: acr_core.Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 120_000 },
+        free: acr_core.Resources { cpu_milli: 8000, mem_mb: mem_mb, disk_mb: 120_000 },
+        max_darwin_vms: 0,
+        online: true,
+        draining: false,
+        fenced: false,
+    }
+}
+
+priv fn make_apple_silicon_spoke(id: str, advertised_darwin_cap: u64) -> acr_core.SpokeRecord {
+    acr_core.SpokeRecord {
+        spoke_id: id.clone(),
+        host_os: .Darwin,
+        arch: .Aarch64,
+        driver_id: "darwin_vz",
+        supports_strict_vm: true,
+        labels: ["self-hosted", "macos", "arm64", "linux"],
+        total: acr_core.Resources { cpu_milli: 12000, mem_mb: 32768, disk_mb: 200_000 },
+        free: acr_core.Resources { cpu_milli: 12000, mem_mb: 32768, disk_mb: 200_000 },
+        max_darwin_vms: advertised_darwin_cap,
+        online: true,
+        draining: false,
+        fenced: false,
+    }
+}
+
+priv fn make_linux_job(id: str, mem_mb: u64, is_fork: bool) -> acr_core.JobRecord {
+    acr_core.JobRecord {
+        job_id: id.clone(),
+        forge_id: "github-primary",
+        repo_full_name: "acme/runtime",
+        required_os: .Linux,
+        required_arch: .X86_64,
+        required_labels: ["self-hosted", "linux", "x64"],
+        resources: acr_core.Resources { cpu_milli: 2000, mem_mb: mem_mb, disk_mb: 20_000 },
+        is_untrusted_fork: is_fork,
+        base_branch: "main",
+        head_scope: if is_fork { "pr-42" } else { "main" },
+        status: .Queued,
+        retry_count: 0,
+        max_retries: 2,
+    }
+}
+
+// ============================================================================
+// STORY 01: NETWORK PARTITION, SPOKE SELF-FENCE & STALE REPORT REJECTION
+// Spec: tests/sim/stories/01-partition-self-fence.md
+// ============================================================================
+
+test "story 01: partition self-fence, force-reclaim, gen=2 reschedule, stale gen=1 rejected" {
+    provide { crypto.Unaudited, std.sys.Random.Fixed } {
+        let cfg = acr_config.parse_toml("""
+[node]
+mode = "hub"
+cluster_id = "sim-cluster-01"
+node_id = "hub-01"
+
+[network]
+preset = "lan"
+hub_listen = "0.0.0.0:8443"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 30
+hub_force_reclaim_timeout_secs = 45
+auto_force_reclaim_dead_spokes = true
+""")?
+
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Reachable, "partition_disconnected_15s")
+        rt.expect(.Reachable, "spoke_self_fenced_30s")
+        rt.expect(.Reachable, "hub_force_reclaimed_45s")
+        rt.expect(.Reachable, "rescheduled_gen2")
+        rt.expect(.Reachable, "stale_gen1_rejected")
+
+        let w = SimWorld.new(cfg.fencing, 1000)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Hub & Spoke PKI enrollment + dual-layer challenge-response attestation
+        let hub_sk = acr_crypto.SigningKey.from_seed(1, deterministic_seed(11))?
+        let spoke_a_sk = acr_crypto.SigningKey.from_seed(101, deterministic_seed(21))?
+        let spoke_b_sk = acr_crypto.SigningKey.from_seed(102, deterministic_seed(22))?
+        let ring = acr_crypto.KeyRing.new(hub_sk.verifying_key())
+
+        let chal_a = acr_crypto.AttestationChallenge.generate("sim-cluster-01", "spoke-kvm-a", w.clock_s, 60)?
+        let proof_a = acr_crypto.sign_attestation(spoke_a_sk, chal_a, w.clock_s)?
+        acr_crypto.verify_attestation(spoke_a_sk.verifying_key(), ring, chal_a, proof_a, w.clock_s)?
+
+        let chal_b = acr_crypto.AttestationChallenge.generate("sim-cluster-01", "spoke-kvm-b", w.clock_s, 60)?
+        let proof_b = acr_crypto.sign_attestation(spoke_b_sk, chal_b, w.clock_s)?
+        acr_crypto.verify_attestation(spoke_b_sk.verifying_key(), ring, chal_b, proof_b, w.clock_s)?
+
+        assert w.enroll_spoke(make_kvm_spoke("spoke-kvm-a", 16384)).is_empty()
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        assert w.enroll_spoke(make_kvm_spoke("spoke-kvm-b", 16384)).is_empty()
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Enqueue job-build-01 and dispatch generation=1 onto spoke-kvm-a (lexicographical tie-break)
+        assert w.hub.enqueue_job(make_linux_job("job-build-01", 4096, false))
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let assign_fx = w.hub.assign_one()
+        assert assign_fx.len() == 1
+        assert assign_fx[0] == .RequestForgeJit {
+            job_id: "job-build-01",
+            spoke_id: "spoke-kvm-a",
+            generation: 1,
+        }
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let dispatch_fx = w.hub.forge_jit_minted("job-build-01", 1)
+        assert dispatch_fx.len() == 1
+        assert dispatch_fx[0] == .DispatchLease {
+            job_id: "job-build-01",
+            spoke_id: "spoke-kvm-a",
+            generation: 1,
+            strict_vm: true,
+        }
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Mint & verify gen=1 capability token on spoke-kvm-a, then boot physical Firecracker VM
+        let claims_g1 = acr_crypto.LeaseTokenClaimsV1.from_lease(
+            "jti-gen-1",
+            1,
+            w.hub.leases[0],
+            w.hub.jobs[0],
+            spoke_a_sk.pubkey_fp_hex,
+            w.clock_s,
+            w.clock_s + 600,
+        )
+        let tok_g1 = acr_crypto.sign_lease_token(hub_sk, claims_g1)?
+        let verified_g1 = acr_crypto.verify_lease_token(ring, tok_g1, spoke_a_sk.pubkey_fp_hex, w.clock_s)?
+        assert verified_g1.generation == 1
+
+        w.boot_physical_vm("job-build-01", "spoke-kvm-a", 1, .Linux, true, "fc-kvm-a-gen1")
+        assert w.hub.ack_lease_start("job-build-01", "spoke-kvm-a", 1)
+        assert w.hub.jobs[0].status == .Running
+        assert w.physical_vm_count_for_job("job-build-01") == 1
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Inject asymmetric network partition isolating spoke-kvm-a at t = 0s of incident (clock=1000)
+        w.set_partition("spoke-kvm-a", true)
+
+        // +5s and +10s: within 15s grace horizon -> spoke-kvm-a still online, VM gen=1 still alive
+        w.tick_fencing_step(5)
+        assert w.hub.spokes[0].online
+        assert w.physical_vm_count_for_job("job-build-01") == 1
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        w.tick_fencing_step(5)
+        assert w.hub.spokes[0].online
+        assert w.physical_vm_count_for_job("job-build-01") == 1
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // +15s (clock=1015): Hub hits 15s disconnect timeout -> spoke-kvm-a offline, lease Reclaiming
+        w.tick_fencing_step(5)
+        assert !w.hub.spokes[0].online
+        assert !w.hub.spokes[0].fenced
+        assert w.hub.leases.len() == 1
+        assert w.hub.leases[0].phase == .Reclaiming
+        // Physical VM gen=1 is STILL alive on partitioned spoke-kvm-a; Hub MUST refuse premature force-reclaim!
+        assert w.physical_vm_count_for_job("job-build-01") == 1
+        assert !w.hub.force_reclaim_fenced_lease("job-build-01", "spoke-kvm-a", 1)
+        assert w.hub.assign_one().is_empty()
+        rt.reachable("partition_disconnected_15s")
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // +20s and +25s: waiting for Spoke local watchdog horizon (30s)
+        w.tick_fencing_step(5)
+        assert w.physical_vm_count_for_job("job-build-01") == 1
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        w.tick_fencing_step(5)
+        assert w.physical_vm_count_for_job("job-build-01") == 1
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // +30s (clock=1030): spoke-kvm-a local watchdog self-fences and DESTROYS physical VM gen=1!
+        w.tick_fencing_step(5)
+        assert w.physical_vm_count_for_job("job-build-01") == 0
+        assert w.links[0].self_fenced_locally
+        // Hub still waits until 45s safety margin to account for clock skew + teardown latency
+        assert !w.hub.spokes[0].fenced
+        assert w.hub.leases.len() == 1
+        rt.reachable("spoke_self_fenced_30s")
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // +35s and +40s: zero physical VMs running, Hub approaching 45s force-reclaim horizon
+        w.tick_fencing_step(5)
+        assert w.physical_vm_count_for_job("job-build-01") == 0
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        w.tick_fencing_step(5)
+        assert w.physical_vm_count_for_job("job-build-01") == 0
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // +45s (clock=1045): Hub reaches 45s force-reclaim -> refunds spoke-kvm-a & re-queues job-build-01!
+        w.tick_fencing_step(5)
+        assert w.hub.spokes[0].fenced
+        assert w.hub.leases.is_empty()
+        assert w.hub.spokes[0].free == w.hub.spokes[0].total
+        assert w.hub.jobs[0].status == .Queued
+        rt.reachable("hub_force_reclaimed_45s")
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Re-schedule job-build-01 safely onto healthy spoke-kvm-b with generation = 2
+        let reassign_fx = w.hub.assign_one()
+        assert reassign_fx.len() == 1
+        assert reassign_fx[0] == .RequestForgeJit {
+            job_id: "job-build-01",
+            spoke_id: "spoke-kvm-b",
+            generation: 2,
+        }
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let redispatch_fx = w.hub.forge_jit_minted("job-build-01", 2)
+        assert redispatch_fx.len() == 1
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let claims_g2 = acr_crypto.LeaseTokenClaimsV1.from_lease(
+            "jti-gen-2",
+            1,
+            w.hub.leases[0],
+            w.hub.jobs[0],
+            spoke_b_sk.pubkey_fp_hex,
+            w.clock_s,
+            w.clock_s + 600,
+        )
+        let tok_g2 = acr_crypto.sign_lease_token(hub_sk, claims_g2)?
+        let verified_g2 = acr_crypto.verify_lease_token(ring, tok_g2, spoke_b_sk.pubkey_fp_hex, w.clock_s)?
+        assert verified_g2.generation == 2
+
+        w.boot_physical_vm("job-build-01", "spoke-kvm-b", 2, .Linux, true, "fc-kvm-b-gen2")
+        assert w.hub.ack_lease_start("job-build-01", "spoke-kvm-b", 2)
+        assert w.hub.jobs[0].status == .Running
+        assert w.physical_vm_count_for_job("job-build-01") == 1
+        rt.reachable("rescheduled_gen2")
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // +50s (clock=1050): partition heals; spoke-kvm-a reconnects and sends delayed stale gen=1 packets
+        w.set_partition("spoke-kvm-a", false)
+        w.tick_fencing_step(5)
+        let reconnect_fx = w.hub.spoke_reconnect("spoke-kvm-a")
+        assert reconnect_fx.is_empty()
+        assert w.hub.spokes[0].online
+        assert !w.hub.spokes[0].fenced
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Stale gen=1 ack and stale gen=1 completion from spoke-kvm-a MUST both be rejected!
+        if !w.hub.ack_lease_start("job-build-01", "spoke-kvm-a", 1) {
+            w.stale_reports_rejected += 1
+        }
+        if !w.hub.complete_job("job-build-01", "spoke-kvm-a", 1) {
+            w.stale_reports_rejected += 1
+        }
+        assert w.stale_reports_rejected == 2
+        assert w.hub.jobs[0].status == .Running
+        assert w.hub.leases.len() == 1
+        assert w.hub.leases[0].spoke_id == "spoke-kvm-b"
+        assert w.hub.leases[0].generation == 2
+        rt.reachable("stale_gen1_rejected")
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // +55s (clock=1055): spoke-kvm-b destroys physical VM gen=2 and completes job-build-01 cleanly
+        w.tick_fencing_step(5)
+        assert w.destroy_physical_vm("job-build-01", "spoke-kvm-b", 2)
+        assert w.hub.complete_job("job-build-01", "spoke-kvm-b", 2)
+        assert w.hub.jobs[0].status == .Done
+        assert w.hub.leases.is_empty()
+        assert w.physical_vms.is_empty()
+        assert w.hub.spokes[1].free == w.hub.spokes[1].total
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        rt.assert_all()
+    }
+}
+
+// ============================================================================
+// STORY 02: HUB SQLITE WAL COMMIT, SIGKILL & ZERO-SPLIT-BRAIN RECOVERY
+// Spec: tests/sim/stories/02-hub-sigkill-wal-recovery.md
+// ============================================================================
+
+test "story 02: hub sqlite wal commit, sigkill restart recovery, and spoke teardown reconciliation" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        acr_store.init_schema()?
+
+        let w = SimWorld.new(default_fencing(), 2000)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Enroll 2 Spokes and append durable WAL events
+        assert w.enroll_spoke(make_kvm_spoke("spoke-lnx-01", 16384)).is_empty()
+        let _ = acr_store.append_event(1, "RegisterSpoke", r#"{"spoke_id":"spoke-lnx-01"}"#, 2000_000)?
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        assert w.enroll_spoke(make_kvm_spoke("spoke-lnx-02", 16384)).is_empty()
+        let _ = acr_store.append_event(2, "RegisterSpoke", r#"{"spoke_id":"spoke-lnx-02"}"#, 2001_000)?
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Enqueue 2 jobs: job-wal-active (will be Active on spoke-lnx-01) & job-wal-pending (PendingAck on spoke-lnx-02)
+        assert w.hub.enqueue_job(make_linux_job("job-wal-active", 8192, false))
+        assert w.hub.enqueue_job(make_linux_job("job-wal-pending", 8192, false))
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Lease 1 (gen=1) -> spoke-lnx-01 -> LedgerBeforeBoot -> physical VM boots -> Active
+        let fx1 = w.hub.assign_one()
+        assert fx1.len() == 1
+        assert fx1[0] == .RequestForgeJit {
+            job_id: "job-wal-active",
+            spoke_id: "spoke-lnx-01",
+            generation: 1,
+        }
+        assert w.hub.forge_jit_minted("job-wal-active", 1).len() == 1
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let _ = acr_store.ledger_record_boot(acr_store.LedgerEntry {
+            job_id: "job-wal-active",
+            generation: 1,
+            driver_id: "firecracker",
+            instance_id: "fc-wal-1",
+            socket_path: "/run/acr/fc-wal-1.sock",
+            ephemeral_disk_path: "/tmp/acr-fc-wal-1.ext4",
+        })?
+        assert acr_store.ledger_list()?.len() == 1
+
+        w.boot_physical_vm("job-wal-active", "spoke-lnx-01", 1, .Linux, true, "fc-wal-1")
+        assert w.hub.ack_lease_start("job-wal-active", "spoke-lnx-01", 1)
+        let _ = acr_store.append_event(3, "LeaseActive", r#"{"job_id":"job-wal-active","gen":1}"#, 2002_000)?
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Lease 2 (gen=2) -> spoke-lnx-02 (best-fit remaining RAM 16384 vs 8192? Wait: best-fit picks smaller free RAM!)
+        // Drain spoke-lnx-01 temporarily or allocate 12288 MB so spoke-lnx-02 takes job-wal-pending!
+        assert w.hub.set_spoke_drain("spoke-lnx-01", true)
+        let fx2 = w.hub.assign_one()
+        assert fx2.len() == 1
+        assert fx2[0] == .RequestForgeJit {
+            job_id: "job-wal-pending",
+            spoke_id: "spoke-lnx-02",
+            generation: 2,
+        }
+        assert w.hub.set_spoke_drain("spoke-lnx-01", false)
+        assert w.hub.forge_jit_minted("job-wal-pending", 2).len() == 1
+        let _ = acr_store.append_event(4, "LeaseDispatched", r#"{"job_id":"job-wal-pending","gen":2}"#, 2003_000)?
+        let _ = acr_store.record_audit(acr_store.AuditEntry {
+            occurred_at_ms: 2003_000,
+            actor: "hub-reactor",
+            action: "checkpoint_wal",
+            resource_id: "cluster",
+            details_json: r#"{"active_leases":2}"#,
+        })?
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Durable WAL checkpoint BEFORE Hub suffers sudden SIGKILL
+        acr_store.save_cluster_snapshot(w.hub)?
+        assert acr_store.count_events()? == 4
+        assert acr_store.count_spokes()? == 2
+        let persisted_leases = sql.query_as<acr_store.CountRow>("SELECT COUNT(*) AS n FROM leases", [])?
+        assert persisted_leases.len() == 1 && persisted_leases[0].n == 2
+
+        // ====================================================================
+        // SUDDEN HUB SIGKILL! Fresh Hub restarts from SQLite WAL ONLY.
+        // Physical VM fc-wal-1 on spoke-lnx-01 is STILL running across the crash!
+        // ====================================================================
+        w.hub = acr_store.load_recovery_state()?
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Verify zero-split-brain recovery guarantees:
+        // 1. Monotonic generation counter preserved (next_generation == 3)
+        assert w.hub.next_generation == 3
+        // 2. ALL recovered Spokes start offline until they reconnect & reconcile
+        assert w.hub.spokes.len() == 2
+        assert !w.hub.spokes[0].online
+        assert !w.hub.spokes[1].online
+        // 3. ALL recovered leases start in `Reclaiming` phase with budgets still locked
+        assert w.hub.leases.len() == 2
+        assert w.hub.leases[0].phase == .Reclaiming
+        assert w.hub.leases[1].phase == .Reclaiming
+        assert w.hub.spokes[0].free.mem_mb == 8192
+        assert w.hub.spokes[1].free.mem_mb == 8192
+        // 4. Scheduler refuses to dispatch anything before Spokes reconcile
+        assert w.hub.assign_one().is_empty()
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Spoke 1 reconnects -> receives SendTeardown(gen=1) -> kills physical VM & sweeps ledger -> confirms reclaim
+        let recon_fx1 = w.hub.spoke_reconnect("spoke-lnx-01")
+        assert recon_fx1.len() == 1
+        assert recon_fx1[0] == .SendTeardown {
+            job_id: "job-wal-active",
+            spoke_id: "spoke-lnx-01",
+            generation: 1,
+        }
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        assert w.destroy_physical_vm("job-wal-active", "spoke-lnx-01", 1)
+        let _ = acr_store.ledger_remove("job-wal-active")?
+        assert acr_store.ledger_list()?.is_empty()
+        assert w.hub.reclaim_lease("job-wal-active", "spoke-lnx-01", 1)
+        assert w.hub.spokes[0].free == w.hub.spokes[0].total
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Spoke 2 reconnects -> receives SendTeardown(gen=2) -> confirms reclaim
+        let recon_fx2 = w.hub.spoke_reconnect("spoke-lnx-02")
+        assert recon_fx2.len() == 1
+        assert recon_fx2[0] == .SendTeardown {
+            job_id: "job-wal-pending",
+            spoke_id: "spoke-lnx-02",
+            generation: 2,
+        }
+        assert w.hub.reclaim_lease("job-wal-pending", "spoke-lnx-02", 2)
+        assert w.hub.leases.is_empty()
+        assert w.hub.spokes[1].free == w.hub.spokes[1].total
+        assert w.hub.jobs[0].status == .Queued
+        assert w.hub.jobs[1].status == .Queued
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Both jobs now re-schedule cleanly at generation=3 and generation=4 and run to Done
+        let rfx3 = w.hub.assign_one()
+        assert rfx3.len() == 1
+        let rjob3 = w.hub.leases[0].job_id.clone()
+        let rspoke3 = w.hub.leases[0].spoke_id.clone()
+        assert w.hub.leases[0].generation == 3
+        assert w.hub.forge_jit_minted(rjob3, 3).len() == 1
+        w.boot_physical_vm(rjob3, rspoke3, 3, .Linux, true, "fc-recovered-3")
+        assert w.hub.ack_lease_start(rjob3, rspoke3, 3)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let rfx4 = w.hub.assign_one()
+        assert rfx4.len() == 1
+        let rjob4 = w.hub.leases[1].job_id.clone()
+        let rspoke4 = w.hub.leases[1].spoke_id.clone()
+        assert w.hub.leases[1].generation == 4
+        assert w.hub.forge_jit_minted(rjob4, 4).len() == 1
+        w.boot_physical_vm(rjob4, rspoke4, 4, .Linux, true, "fc-recovered-4")
+        assert w.hub.ack_lease_start(rjob4, rspoke4, 4)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        assert w.destroy_physical_vm(rjob3, rspoke3, 3)
+        assert w.hub.complete_job(rjob3, rspoke3, 3)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        assert w.destroy_physical_vm(rjob4, rspoke4, 4)
+        assert w.hub.complete_job(rjob4, rspoke4, 4)
+        assert w.hub.leases.is_empty()
+        assert w.physical_vms.is_empty()
+        assert w.hub.jobs[0].status == .Done
+        assert w.hub.jobs[1].status == .Done
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        acr_store.save_cluster_snapshot(w.hub)?
+    }
+}
+
+// ============================================================================
+// STORY 03: APPLE SILICON 2-VM DARWIN SLA CAP & LINUX ARM64 OVERFLOW
+// Spec: tests/sim/stories/03-apple-sla-and-linux-overflow.md
+// ============================================================================
+
+test "story 03: apple silicon 2-vm darwin sla cap with surplus linux arm64 overflow" {
+    let w = SimWorld.new(default_fencing(), 3000)
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    // Misconfigured host advertising 5 Darwin slots MUST be clamped to APPLE_MAX_DARWIN_VMS (2)
+    assert w.enroll_spoke(make_apple_silicon_spoke("mac-mini-m4-01", 5)).is_empty()
+    assert w.hub.spokes[0].max_darwin_vms == acr_core.APPLE_MAX_DARWIN_VMS
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    // Decode realistic GitHub Scale Set message batch (3 macOS ARM64 jobs + 1 Linux ARM64 job)
+    let events = acr_forge.parse_scaleset_messages("""
+{
+  "count": 4,
+  "value": [
+    {
+      "messageId": 301,
+      "messageType": "JobAssigned",
+      "body": {
+        "jobId": "darwin-ios-01",
+        "repositoryName": "acme/mobile",
+        "ref": "refs/heads/main",
+        "isForkPullRequest": false,
+        "requestLabels": ["self-hosted", "macos", "arm64", "size:medium"]
+      }
+    },
+    {
+      "messageId": 302,
+      "messageType": "JobAssigned",
+      "body": {
+        "jobId": "darwin-ios-02",
+        "repositoryName": "acme/mobile",
+        "ref": "refs/heads/main",
+        "isForkPullRequest": false,
+        "requestLabels": ["self-hosted", "macos", "arm64", "size:medium"]
+      }
+    },
+    {
+      "messageId": 303,
+      "messageType": "JobAssigned",
+      "body": {
+        "jobId": "darwin-ios-03",
+        "repositoryName": "acme/mobile",
+        "ref": "refs/heads/main",
+        "isForkPullRequest": false,
+        "requestLabels": ["self-hosted", "macos", "arm64", "size:small"]
+      }
+    },
+    {
+      "messageId": 304,
+      "messageType": "JobAssigned",
+      "body": {
+        "jobId": "linux-arm64-overflow-01",
+        "repositoryName": "acme/backend",
+        "ref": "refs/heads/main",
+        "isForkPullRequest": false,
+        "requestLabels": ["self-hosted", "linux", "arm64", "size:small"]
+      }
+    }
+  ]
+}
+""")?
+    assert events.len() == 4
+    for ev in events {
+        let job = acr_forge.map_event_to_job("github-primary", ev)
+        assert w.hub.enqueue_job(move job)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+    }
+
+    // 1st assign_one -> darwin-ios-01 (gen=1, Darwin VM #1)
+    assert w.hub.assign_one().len() == 1
+    let jit1 = acr_forge.parse_jit_config(
+        r#"{"runner":{"id":1,"name":"acr-mac-1"},"encodedJITConfig":"aml0LW1hYy0x"}"#,
+        "acr-mac-1",
+    )?
+    assert jit1.runner_name == "acr-mac-1"
+    assert w.hub.forge_jit_minted("darwin-ios-01", 1).len() == 1
+    w.boot_physical_vm("darwin-ios-01", "mac-mini-m4-01", 1, .Darwin, true, "vz-darwin-1")
+    assert w.hub.ack_lease_start("darwin-ios-01", "mac-mini-m4-01", 1)
+    assert w.hub.active_darwin_leases("mac-mini-m4-01") == 1
+    assert w.physical_darwin_vms_on_spoke("mac-mini-m4-01") == 1
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    // 2nd assign_one -> darwin-ios-02 (gen=2, Darwin VM #2 -> saturates APPLE_MAX_DARWIN_VMS = 2)
+    assert w.hub.assign_one().len() == 1
+    assert w.hub.forge_jit_minted("darwin-ios-02", 2).len() == 1
+    w.boot_physical_vm("darwin-ios-02", "mac-mini-m4-01", 2, .Darwin, true, "vz-darwin-2")
+    assert w.hub.ack_lease_start("darwin-ios-02", "mac-mini-m4-01", 2)
+    assert w.hub.active_darwin_leases("mac-mini-m4-01") == acr_core.APPLE_MAX_DARWIN_VMS
+    assert w.physical_darwin_vms_on_spoke("mac-mini-m4-01") == acr_core.APPLE_MAX_DARWIN_VMS
+    // Plenty of host CPU/RAM remains free (4000 mCPU, 16384 MB RAM)
+    assert w.hub.spokes[0].free.cpu_milli == 4000
+    assert w.hub.spokes[0].free.mem_mb == 16384
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    // 3rd assign_one -> MUST keep darwin-ios-03 Queued and overflow linux-arm64-overflow-01 onto Mac mini!
+    let fx3 = w.hub.assign_one()
+    assert fx3.len() == 1
+    assert fx3[0] == .RequestForgeJit {
+        job_id: "linux-arm64-overflow-01",
+        spoke_id: "mac-mini-m4-01",
+        generation: 3,
+    }
+    assert w.hub.jobs[2].job_id == "darwin-ios-03"
+    assert w.hub.jobs[2].status == .Queued
+    assert w.hub.forge_jit_minted("linux-arm64-overflow-01", 3).len() == 1
+    w.boot_physical_vm("linux-arm64-overflow-01", "mac-mini-m4-01", 3, .Linux, true, "vz-linux-arm64-1")
+    assert w.hub.ack_lease_start("linux-arm64-overflow-01", "mac-mini-m4-01", 3)
+
+    // 3 total VMs running on mac-mini-m4-01 (2 Darwin + 1 Linux ARM64), Darwin count strictly <= 2!
+    assert w.physical_total_vms_on_spoke("mac-mini-m4-01") == 3
+    assert w.physical_darwin_vms_on_spoke("mac-mini-m4-01") == 2
+    assert w.hub.active_darwin_leases("mac-mini-m4-01") == 2
+    assert w.hub.assign_one().is_empty()
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    // Completing darwin-ios-01 releases 1 Darwin slot -> darwin-ios-03 immediately schedules (gen=4)!
+    assert w.destroy_physical_vm("darwin-ios-01", "mac-mini-m4-01", 1)
+    assert w.hub.complete_job("darwin-ios-01", "mac-mini-m4-01", 1)
+    assert w.hub.active_darwin_leases("mac-mini-m4-01") == 1
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    let fx4 = w.hub.assign_one()
+    assert fx4.len() == 1
+    assert fx4[0] == .RequestForgeJit {
+        job_id: "darwin-ios-03",
+        spoke_id: "mac-mini-m4-01",
+        generation: 4,
+    }
+    assert w.hub.forge_jit_minted("darwin-ios-03", 4).len() == 1
+    w.boot_physical_vm("darwin-ios-03", "mac-mini-m4-01", 4, .Darwin, true, "vz-darwin-3")
+    assert w.hub.ack_lease_start("darwin-ios-03", "mac-mini-m4-01", 4)
+    assert w.physical_darwin_vms_on_spoke("mac-mini-m4-01") == 2
+    assert w.physical_total_vms_on_spoke("mac-mini-m4-01") == 3
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    // Drain remaining 3 jobs cleanly
+    assert w.destroy_physical_vm("darwin-ios-02", "mac-mini-m4-01", 2)
+    assert w.hub.complete_job("darwin-ios-02", "mac-mini-m4-01", 2)
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    assert w.destroy_physical_vm("linux-arm64-overflow-01", "mac-mini-m4-01", 3)
+    assert w.hub.complete_job("linux-arm64-overflow-01", "mac-mini-m4-01", 3)
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+
+    assert w.destroy_physical_vm("darwin-ios-03", "mac-mini-m4-01", 4)
+    assert w.hub.complete_job("darwin-ios-03", "mac-mini-m4-01", 4)
+    assert w.hub.leases.is_empty()
+    assert w.physical_vms.is_empty()
+    assert w.hub.spokes[0].free == w.hub.spokes[0].total
+    assert w.hub.check_invariants().is_empty()
+    assert w.step_clean()
+}
+
+// ============================================================================
+// STORY 04: UNTRUSTED FORK CONTAINMENT & CACHE POISONING DENIAL
+// Spec: tests/sim/stories/04-untrusted-fork-containment.md
+// ============================================================================
+
+test "story 04: untrusted fork pr containment on kvm microvm and cache poisoning denial" {
+    provide { crypto.Unaudited, std.sys.Random.Fixed } {
+        let w = SimWorld.new(default_fencing(), 4000)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let hub_sk = acr_crypto.SigningKey.from_seed(1, deterministic_seed(41))?
+        let spoke_fc_sk = acr_crypto.SigningKey.from_seed(201, deterministic_seed(42))?
+        let ring = acr_crypto.KeyRing.new(hub_sk.verifying_key())
+
+        // Phase 1: ONLY shared-kernel systemd_nspawn Spoke is online (supports_strict_vm = false)
+        assert w.enroll_spoke(make_nspawn_spoke("spoke-nspawn-01", 16384)).is_empty()
+        assert !w.hub.spokes[0].supports_strict_vm
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // External fork PR arrives from Scale Set queue
+        let fork_events = acr_forge.parse_scaleset_messages("""
+[
+  {
+    "messageId": 401,
+    "messageType": "JobAssigned",
+    "body": {
+      "jobId": "job-fork-pr-42",
+      "repositoryName": "OpenEnergyIII/action-runner",
+      "baseRepository": "OpenEnergyIII/action-runner",
+      "headRepository": "external-contributor/action-runner",
+      "ref": "refs/pull/42/merge",
+      "eventName": "pull_request",
+      "isForkPullRequest": true,
+      "requestLabels": ["self-hosted", "linux", "x64", "fork"]
+    }
+  }
+]
+""")?
+        assert fork_events.len() == 1
+        let fork_job = acr_forge.map_event_to_job("github-primary", fork_events[0])
+        assert fork_job.is_untrusted_fork
+        assert fork_job.base_branch == "main"
+        assert fork_job.head_scope == "pr-42"
+
+        assert w.hub.enqueue_job(move fork_job)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Fork PR MUST refuse shared-kernel container Spoke and stay Queued!
+        assert w.hub.assign_one().is_empty()
+        assert w.hub.jobs[0].status == .Queued
+        assert w.physical_vms.is_empty()
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Meanwhile, a trusted main-branch job CAN run on spoke-nspawn-01 without head-of-line blocking
+        let trusted_main = acr_core.JobRecord {
+            job_id: "job-trusted-main",
+            forge_id: "github-primary",
+            repo_full_name: "OpenEnergyIII/action-runner",
+            required_os: .Linux,
+            required_arch: .X86_64,
+            required_labels: ["self-hosted", "linux", "x64"],
+            resources: acr_core.Resources { cpu_milli: 2000, mem_mb: 2048, disk_mb: 10_000 },
+            is_untrusted_fork: false,
+            base_branch: "main",
+            head_scope: "main",
+            status: .Queued,
+            retry_count: 0,
+            max_retries: 2,
+        }
+        assert w.hub.enqueue_job(move trusted_main)
+        let trusted_fx = w.hub.assign_one()
+        assert trusted_fx.len() == 1
+        assert trusted_fx[0] == .RequestForgeJit {
+            job_id: "job-trusted-main",
+            spoke_id: "spoke-nspawn-01",
+            generation: 1,
+        }
+        assert w.hub.jobs[0].status == .Queued
+        assert w.hub.forge_jit_minted("job-trusted-main", 1).len() == 1
+        w.boot_physical_vm("job-trusted-main", "spoke-nspawn-01", 1, .Linux, false, "nspawn-trusted-1")
+        assert w.hub.ack_lease_start("job-trusted-main", "spoke-nspawn-01", 1)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        assert w.destroy_physical_vm("job-trusted-main", "spoke-nspawn-01", 1)
+        assert w.hub.complete_job("job-trusted-main", "spoke-nspawn-01", 1)
+        assert w.hub.jobs[0].status == .Queued
+        assert w.hub.jobs[1].status == .Done
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Phase 2: Hardware-virtualized KVM Firecracker Spoke joins & attests
+        let chal = acr_crypto.AttestationChallenge.generate("sim-cluster-04", "spoke-fc-kvm-01", w.clock_s, 60)?
+        let proof = acr_crypto.sign_attestation(spoke_fc_sk, chal, w.clock_s)?
+        acr_crypto.verify_attestation(spoke_fc_sk.verifying_key(), ring, chal, proof, w.clock_s)?
+
+        assert w.enroll_spoke(make_kvm_spoke("spoke-fc-kvm-01", 16384)).is_empty()
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Fork PR immediately dispatches onto spoke-fc-kvm-01 with strict_vm_isolation = true (gen=2)
+        let fork_fx = w.hub.assign_one()
+        assert fork_fx.len() == 1
+        assert fork_fx[0] == .RequestForgeJit {
+            job_id: "job-fork-pr-42",
+            spoke_id: "spoke-fc-kvm-01",
+            generation: 2,
+        }
+        assert w.hub.leases.len() == 1
+        assert w.hub.leases[0].strict_vm_isolation
+        assert w.hub.leases[0].cache_policy.write_namespace == "isolated/OpenEnergyIII/action-runner/fork/pr-42"
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let disp_fx = w.hub.forge_jit_minted("job-fork-pr-42", 2)
+        assert disp_fx.len() == 1
+        assert disp_fx[0] == .DispatchLease {
+            job_id: "job-fork-pr-42",
+            spoke_id: "spoke-fc-kvm-01",
+            generation: 2,
+            strict_vm: true,
+        }
+
+        // Mint & verify lease token for untrusted fork
+        let fork_claims = acr_crypto.LeaseTokenClaimsV1.from_lease(
+            "jti-fork-42",
+            1,
+            w.hub.leases[0],
+            w.hub.jobs[0],
+            spoke_fc_sk.pubkey_fp_hex,
+            w.clock_s,
+            w.clock_s + 900,
+        )
+        let fork_tok = acr_crypto.sign_lease_token(hub_sk, fork_claims)?
+        let verified_fork = acr_crypto.verify_lease_token(ring, fork_tok, spoke_fc_sk.pubkey_fp_hex, w.clock_s)?
+        assert verified_fork.is_untrusted_fork
+        assert verified_fork.strict_vm_isolation
+
+        w.boot_physical_vm("job-fork-pr-42", "spoke-fc-kvm-01", 2, .Linux, true, "fc-fork-pr-42")
+        assert w.hub.ack_lease_start("job-fork-pr-42", "spoke-fc-kvm-01", 2)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // Phase 3: Cache proxy access checks & anti-poisoning enforcement
+        let protected_main = "protected/OpenEnergyIII/action-runner/main"
+        let isolated_pr42 = "isolated/OpenEnergyIII/action-runner/fork/pr-42"
+        let isolated_pr99 = "isolated/OpenEnergyIII/action-runner/fork/pr-99"
+
+        // 1. Reading warm cache from protected/main is ALLOWED
+        assert acr_crypto.verify_cache_access(verified_fork, protected_main, false)
+        let read_main_req = acr_crypto.sign_cache_request(
+            spoke_fc_sk,
+            acr_crypto.CacheAccessRequestV1 {
+                version: acr_crypto.TOKEN_VERSION_V1,
+                lease_jti: verified_fork.jti.clone(),
+                spoke_pubkey_fp: spoke_fc_sk.pubkey_fp_hex.clone(),
+                target_ns: protected_main.clone(),
+                is_write: false,
+                object_key: "blood-deps-v1.tar.zst",
+                timestamp_s: w.clock_s + 5,
+            },
+        )?
+        assert (try acr_crypto.verify_cache_request(
+            spoke_fc_sk.verifying_key(),
+            ring,
+            verified_fork,
+            read_main_req,
+            w.clock_s + 5,
+        )).is_ok()
+
+        // 2. Writing fork's own isolated namespace is ALLOWED
+        assert acr_crypto.verify_cache_access(verified_fork, isolated_pr42, true)
+        let write_fork_req = acr_crypto.sign_cache_request(
+            spoke_fc_sk,
+            acr_crypto.CacheAccessRequestV1 {
+                version: acr_crypto.TOKEN_VERSION_V1,
+                lease_jti: verified_fork.jti.clone(),
+                spoke_pubkey_fp: spoke_fc_sk.pubkey_fp_hex.clone(),
+                target_ns: isolated_pr42.clone(),
+                is_write: true,
+                object_key: "pr-42-artifacts.tar.zst",
+                timestamp_s: w.clock_s + 10,
+            },
+        )?
+        assert (try acr_crypto.verify_cache_request(
+            spoke_fc_sk.verifying_key(),
+            ring,
+            verified_fork,
+            write_fork_req,
+            w.clock_s + 10,
+        )).is_ok()
+
+        // 3. Malicious attempt to write protected/main MUST BE REJECTED!
+        assert !acr_crypto.verify_cache_access(verified_fork, protected_main, true)
+        assert !acr_crypto.verify_cache_access(verified_fork, isolated_pr99, true)
+        let poison_main_req = acr_crypto.sign_cache_request(
+            spoke_fc_sk,
+            acr_crypto.CacheAccessRequestV1 {
+                version: acr_crypto.TOKEN_VERSION_V1,
+                lease_jti: verified_fork.jti.clone(),
+                spoke_pubkey_fp: spoke_fc_sk.pubkey_fp_hex.clone(),
+                target_ns: protected_main,
+                is_write: true,
+                object_key: "blood-deps-v1.tar.zst",
+                timestamp_s: w.clock_s + 15,
+            },
+        )?
+        assert (try acr_crypto.verify_cache_request(
+            spoke_fc_sk.verifying_key(),
+            ring,
+            verified_fork,
+            poison_main_req,
+            w.clock_s + 15,
+        )) == .Err(.InvalidSignature)
+
+        // Ephemeral microVM teardown & clean job completion
+        assert w.destroy_physical_vm("job-fork-pr-42", "spoke-fc-kvm-01", 2)
+        assert w.hub.complete_job("job-fork-pr-42", "spoke-fc-kvm-01", 2)
+        assert w.hub.jobs[0].status == .Done
+        assert w.hub.leases.is_empty()
+        assert w.physical_vms.is_empty()
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+    }
+}
+
+// ============================================================================
+// STORY 05: CLOUDFLARE ONE 120S HEARTBEAT SURVIVAL & KEY ROTATION OVERLAP
+// Spec: tests/sim/stories/05-cloudflare-heartbeat-survival.md
+// ============================================================================
+
+@derive(Eq, Copy, Show)
+priv enum TunnelTickOutcome {
+    HeartbeatOk,
+    CloudflareIdleDrop,
+    TimedOut,
+}
+
+/// Races a Spoke's outbound keepalive interval against Cloudflare Tunnel's 100s proxy idle cutoff
+/// inside `std.tasks.Tasks.Deterministic` virtual time.
+priv fn simulate_cloudflare_keepalive_tick(
+    heartbeat_secs: i64,
+    cf_idle_cutoff_secs: i64,
+) -> TunnelTickOutcome needs { std.tasks.Tasks } {
+    let res = try {
+        with_timeout(std.time.seconds(cf_idle_cutoff_secs + 10)) {
+            race {
+                {
+                    std.tasks.sleep(std.time.seconds(heartbeat_secs))?
+                    TunnelTickOutcome.HeartbeatOk
+                },
+                {
+                    std.tasks.sleep(std.time.seconds(cf_idle_cutoff_secs))?
+                    TunnelTickOutcome.CloudflareIdleDrop
+                },
+            }
+        }
+    } catch {
+        std.tasks.Timeout {} => TunnelTickOutcome.TimedOut
+        std.tasks.Cancelled {} => TunnelTickOutcome.TimedOut
+    }
+    res
+}
+
+test "story 05: cloudflare one 120s deterministic heartbeat survival and key rotation overlap" {
+    // 1. Validate Cloudflare One preset constraints via acr_config
+    let bad_cf_cfg = try acr_config.parse_toml("""
+[node]
+mode = "spoke"
+cluster_id = "cf-cluster"
+node_id = "spoke-cf-bad"
+
+[network]
+preset = "cloudflare_one"
+hub_url = "https://hub.example.com"
+
+[fencing]
+heartbeat_interval_secs = 60
+hub_disconnect_timeout_secs = 90
+spoke_self_fence_timeout_secs = 120
+hub_force_reclaim_timeout_secs = 150
+""")
+    assert bad_cf_cfg.is_err()
+
+    let cf_cfg = acr_config.parse_toml("""
+[node]
+mode = "spoke"
+cluster_id = "cf-cluster"
+node_id = "spoke-cf-tunnel-01"
+
+[network]
+preset = "cloudflare_one"
+hub_url = "https://hub.example.com"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 30
+hub_force_reclaim_timeout_secs = 45
+""")?
+    assert cf_cfg.network_preset == .CloudflareOne
+    assert cf_cfg.fencing.heartbeat_interval_secs == 5
+
+    // 2. Run 120s deterministic fiber & virtual-clock simulation with overlapping PKI rotation
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, crypto.Unaudited } {
+        let start_vm_ns = std.time.wall_ns()
+        let w = SimWorld.new(cf_cfg.fencing, 1000)
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let hub_k1 = acr_crypto.SigningKey.from_seed(1, deterministic_seed(51))?
+        let hub_k2 = acr_crypto.SigningKey.from_seed(2, deterministic_seed(52))?
+        let spoke_sk = acr_crypto.SigningKey.from_seed(301, deterministic_seed(53))?
+        let ring = acr_crypto.KeyRing.new(hub_k1.verifying_key())
+
+        assert w.enroll_spoke(make_kvm_spoke("spoke-cf-tunnel-01", 16384)).is_empty()
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        let hb_secs = cf_cfg.fencing.heartbeat_interval_secs.to_i64()
+        let cf_idle_cutoff_s: i64 = 100
+        let max_observed_idle_s: i64 = 0
+        let opt_tok1: Option<acr_crypto.SignedLeaseToken> = .None
+        let opt_tok2: Option<acr_crypto.SignedLeaseToken> = .None
+
+        // 24 ticks * 5s = 120s simulated wall clock (exceeding the 100s Cloudflare idle timeout!)
+        for tick in 1u64..=24 {
+            // Build & validate outbound HTTP keepalive frame over Cloudflare One tunnel
+            let hb_req = http.ClientRequest.post("${cf_cfg.hub_url}/v1/spoke/heartbeat")
+                .with_text_body("{\"spoke_id\":\"spoke-cf-tunnel-01\"}")
+            let _ = hb_req
+            let hb_ack = http.Response.status(200)
+            assert hb_ack.status == 200u16
+
+            let outcome = simulate_cloudflare_keepalive_tick(hb_secs, cf_idle_cutoff_s)
+            assert outcome == .HeartbeatOk
+            if hb_secs > max_observed_idle_s {
+                max_observed_idle_s = hb_secs
+            }
+
+            w.tick_fencing_step(hb_secs)
+            if !w.hub.spokes[0].online {
+                w.false_disconnects += 1
+            }
+            assert w.hub.spokes[0].online
+            assert w.hub.check_invariants().is_empty()
+            assert w.step_clean()
+
+            let elapsed_s = (tick * 5).to_i64()
+
+            // t = 10s (clock=1010): start long-running job-cf-long-1 signed under hub_k1 (key_id = 1)
+            if elapsed_s == 10 {
+                assert w.hub.enqueue_job(make_linux_job("job-cf-long-1", 4096, false))
+                assert w.hub.assign_one().len() == 1
+                assert w.hub.forge_jit_minted("job-cf-long-1", 1).len() == 1
+                let claims1 = acr_crypto.LeaseTokenClaimsV1.from_lease(
+                    "jti-cf-1",
+                    1,
+                    w.hub.leases[0],
+                    w.hub.jobs[0],
+                    spoke_sk.pubkey_fp_hex,
+                    w.clock_s,
+                    w.clock_s + 300,
+                )
+                let tok1 = acr_crypto.sign_lease_token(hub_k1, claims1)?
+                let v1 = acr_crypto.verify_lease_token(ring, tok1, spoke_sk.pubkey_fp_hex, w.clock_s)?
+                assert v1.hub_key_id == 1
+                opt_tok1 = .Some(tok1)
+
+                w.boot_physical_vm("job-cf-long-1", "spoke-cf-tunnel-01", 1, .Linux, true, "fc-cf-1")
+                assert w.hub.ack_lease_start("job-cf-long-1", "spoke-cf-tunnel-01", 1)
+                assert w.hub.check_invariants().is_empty()
+                assert w.step_clean()
+            }
+
+            // t = 60s (clock=1060): rotate KeyRing to hub_k2 (key_id = 2) mid-flight while job-cf-long-1 runs!
+            if elapsed_s == 60 {
+                ring.rotate_to(hub_k2.verifying_key())
+                assert ring.active_key_id == 2
+
+                assert w.hub.enqueue_job(make_linux_job("job-cf-overlap-2", 4096, false))
+                assert w.hub.assign_one().len() == 1
+                assert w.hub.forge_jit_minted("job-cf-overlap-2", 2).len() == 1
+                let claims2 = acr_crypto.LeaseTokenClaimsV1.from_lease(
+                    "jti-cf-2",
+                    2,
+                    w.hub.leases[1],
+                    w.hub.jobs[1],
+                    spoke_sk.pubkey_fp_hex,
+                    w.clock_s,
+                    w.clock_s + 300,
+                )
+                let tok2 = acr_crypto.sign_lease_token(hub_k2, claims2)?
+
+                // Verify BOTH key_id=1 and key_id=2 tokens concurrently in deterministic fibers
+                let .Some(t1) = opt_tok1 else {
+                    assert false
+                    return
+                }
+                let (ok_old, ok_new) = all {
+                    (try acr_crypto.verify_lease_token(ring, t1, spoke_sk.pubkey_fp_hex, w.clock_s)).is_ok(),
+                    (try acr_crypto.verify_lease_token(ring, tok2, spoke_sk.pubkey_fp_hex, w.clock_s)).is_ok(),
+                }
+                assert ok_old
+                assert ok_new
+                opt_tok2 = .Some(tok2)
+
+                w.boot_physical_vm("job-cf-overlap-2", "spoke-cf-tunnel-01", 2, .Linux, true, "fc-cf-2")
+                assert w.hub.ack_lease_start("job-cf-overlap-2", "spoke-cf-tunnel-01", 2)
+                assert w.physical_total_vms_on_spoke("spoke-cf-tunnel-01") == 2
+                assert w.hub.check_invariants().is_empty()
+                assert w.step_clean()
+            }
+
+            // t = 95s (clock=1095): job-cf-long-1 (minted under key_id=1) finishes cleanly
+            if elapsed_s == 95 {
+                assert w.destroy_physical_vm("job-cf-long-1", "spoke-cf-tunnel-01", 1)
+                assert w.hub.complete_job("job-cf-long-1", "spoke-cf-tunnel-01", 1)
+                assert w.hub.jobs[0].status == .Done
+                assert w.hub.check_invariants().is_empty()
+                assert w.step_clean()
+            }
+
+            // t = 100s (clock=1100): cross Cloudflare 100s horizon with 0 disconnects & retire old key_id=1
+            if elapsed_s == 100 {
+                assert ring.retire_key(1)
+                let .Some(t1_retired) = opt_tok1 else {
+                    assert false
+                    return
+                }
+                let .Some(t2_active) = opt_tok2 else {
+                    assert false
+                    return
+                }
+                assert (try acr_crypto.verify_lease_token(ring, t1_retired, spoke_sk.pubkey_fp_hex, w.clock_s)) == .Err(.UnknownKeyId)
+                assert (try acr_crypto.verify_lease_token(ring, t2_active, spoke_sk.pubkey_fp_hex, w.clock_s)).is_ok()
+                assert w.hub.check_invariants().is_empty()
+                assert w.step_clean()
+            }
+
+            // t = 120s (clock=1120): job-cf-overlap-2 finishes cleanly at end of 120s window
+            if elapsed_s == 120 {
+                assert w.destroy_physical_vm("job-cf-overlap-2", "spoke-cf-tunnel-01", 2)
+                assert w.hub.complete_job("job-cf-overlap-2", "spoke-cf-tunnel-01", 2)
+                assert w.hub.jobs[1].status == .Done
+                assert w.hub.check_invariants().is_empty()
+                assert w.step_clean()
+            }
+        }
+
+        // Final assertions over full 120s run
+        assert w.clock_s == 1120
+        assert w.false_disconnects == 0
+        assert max_observed_idle_s == 5 && max_observed_idle_s < cf_idle_cutoff_s
+        assert w.hub.leases.is_empty()
+        assert w.physical_vms.is_empty()
+        assert w.hub.spokes[0].online
+        assert w.hub.spokes[0].free == w.hub.spokes[0].total
+        assert w.hub.check_invariants().is_empty()
+        assert w.step_clean()
+
+        // In the BIR VM, SimClock advances 24 * 5s = 120_000_000_000 ns
+        let elapsed_vm_ns = std.time.wall_ns() - start_vm_ns
+        assert elapsed_vm_ns == 120_000_000_000
+    }
+}

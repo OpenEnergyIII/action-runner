@@ -1,0 +1,71 @@
+{
+  "count": 3,
+  "value": [
+    {
+      "messageId": 1001,
+      "messageType": "JobAssigned",
+      "body": {
+        "jobId": "job-trusted-main-linux-01",
+        "jobDisplayName": "build-and-test (linux-x64)",
+        "runnerRequestId": 5001,
+        "repositoryName": "OpenEnergyIII/action-runner",
+        "baseRepository": "OpenEnergyIII/action-runner",
+        "headRepository": "OpenEnergyIII/action-runner",
+        "ref": "refs/heads/main",
+        "eventName": "push",
+        "isForkPullRequest": false,
+        "labels": ["self-hosted", "linux", "x64"],
+        "requestLabels": ["self-hosted", "linux", "x64", "size:medium"],
+        "jobTimeoutMinutes": 30
+      },
+      "statistics": {
+        "totalAvailableJobs": 2,
+        "totalAssignedJobs": 1
+      }
+    },
+    {
+      "messageId": 1002,
+      "messageType": "JobAssigned",
+      "body": {
+        "jobId": "job-untrusted-fork-pr-42",
+        "jobDisplayName": "pr-check (external-fork)",
+        "runnerRequestId": 5002,
+        "repositoryName": "OpenEnergyIII/action-runner",
+        "baseRepository": "OpenEnergyIII/action-runner",
+        "headRepository": "external-contributor/action-runner",
+        "ref": "refs/pull/42/merge",
+        "eventName": "pull_request",
+        "isForkPullRequest": true,
+        "labels": ["self-hosted", "linux", "x64"],
+        "requestLabels": ["self-hosted", "linux", "x64", "fork"],
+        "jobTimeoutMinutes": 15
+      },
+      "statistics": {
+        "totalAvailableJobs": 1,
+        "totalAssignedJobs": 2
+      }
+    },
+    {
+      "messageId": 1003,
+      "messageType": "JobAssigned",
+      "body": {
+        "jobId": "job-trusted-main-macos-01",
+        "jobDisplayName": "darwin-arm64-release",
+        "runnerRequestId": 5003,
+        "repositoryName": "OpenEnergyIII/action-runner",
+        "baseRepository": "OpenEnergyIII/action-runner",
+        "headRepository": "OpenEnergyIII/action-runner",
+        "ref": "refs/heads/main",
+        "eventName": "push",
+        "isForkPullRequest": false,
+        "labels": ["self-hosted", "macos", "arm64"],
+        "requestLabels": ["self-hosted", "macos", "arm64", "size:medium"],
+        "jobTimeoutMinutes": 45
+      },
+      "statistics": {
+        "totalAvailableJobs": 0,
+        "totalAssignedJobs": 3
+      }
+    }
+  ]
+}

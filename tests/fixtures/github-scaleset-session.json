@@ -1,0 +1,27 @@
+{
+  "sessionId": "8f3b2c1a-4d5e-4f6a-9b7c-1d2e3f4a5b6c",
+  "ownerName": "acr-hub-01",
+  "runnerScaleSet": {
+    "id": 101,
+    "name": "acr-home-linux-x64",
+    "runnerGroupId": 1,
+    "runnerGroupName": "Default",
+    "labels": [
+      { "name": "self-hosted", "type": "System" },
+      { "name": "linux", "type": "ReadOnly" },
+      { "name": "x64", "type": "ReadOnly" }
+    ]
+  },
+  "messageQueueUrl": "https://pipelines.example.invalid/scaleset/101/messages",
+  "messageQueueAccessToken": "SYNTHETIC_QUEUE_ACCESS_TOKEN_NOT_A_REAL_SECRET",
+  "statistics": {
+    "totalAvailableJobs": 3,
+    "totalAcquiredJobs": 0,
+    "totalAssignedJobs": 0,
+    "totalRunningJobs": 0,
+    "totalRegisteredRunners": 0,
+    "totalBusyRunners": 0,
+    "totalIdleRunners": 0
+  },
+  "useV2Flow": true
+}

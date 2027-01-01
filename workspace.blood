@@ -1,0 +1,21 @@
+Workspace {
+    toolchain: "0.0.30"
+    members: [
+        "packages/acr_core",
+        "packages/acr_crypto",
+        "packages/acr_config",
+        "packages/acr_forge",
+        "packages/acr_sandbox",
+        "packages/acr_store",
+        "packages/acr_net",
+        "packages/acr_cli",
+        "packages/acr_sim",
+        "packages/acr_fuzz",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

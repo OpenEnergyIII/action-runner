@@ -1,0 +1,509 @@
+namespace acr_fuzz
+
+// ---------------------------------------------------------------------------
+// Deterministic mutation & corpus helpers
+// ---------------------------------------------------------------------------
+
+priv fn mutate_ascii_bytes(seed_text: str, mut t: std.Tape) -> str {
+    let raw = std.bytes.of_str(seed_text)
+    if raw.is_empty() {
+        return t.ascii(64)
+    }
+    let op = t.pick(5)
+    match op {
+        0 => {
+            // Single-byte overwrite with arbitrary printable/control ASCII.
+            let idx = t.pick(raw.len())
+            let b = t.uint_span(1, 126).to_u8()
+            raw[idx] = b
+        }
+        1 => {
+            // Truncation to a prefix.
+            let cut = t.pick(raw.len())
+            raw = raw.slice(0, cut)
+        }
+        2 => {
+            // Multi-byte perturbation.
+            let edits = t.uint_span(1, 4)
+            for _ in 0u64..edits {
+                if !raw.is_empty() {
+                    let idx = t.pick(raw.len())
+                    raw[idx] = t.uint_span(9, 126).to_u8()
+                }
+            }
+        }
+        3 => {
+            // Delete a random span.
+            let start = t.pick(raw.len())
+            let remain = raw.len() - start
+            let drop_len = t.uint_span(1, remain)
+            let out: Vec<u8> = []
+            for i in 0u64..start {
+                out.push(raw[i])
+            }
+            for i in (start + drop_len)..raw.len() {
+                out.push(raw[i])
+            }
+            raw = out
+        }
+        _ => {
+            // Splice random ASCII chunk at a chosen offset.
+            let pos = t.uint_span(0, raw.len())
+            let extra = std.bytes.of_str(t.ascii(24))
+            let out: Vec<u8> = []
+            for i in 0u64..pos {
+                out.push(raw[i])
+            }
+            for b in extra {
+                out.push(b)
+            }
+            for i in pos..raw.len() {
+                out.push(raw[i])
+            }
+            raw = out
+        }
+    }
+    match try std.text.from_utf8(raw) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn flip_hex_nibble(b: u8, salt: u64) -> u8 {
+    let hex_chars = "0123456789abcdef"
+    let cur = hex_chars.find(std.text.from_utf8([b]) ?? "0") ?? 0u64
+    let delta = (salt % 15u64) + 1u64
+    let next = (cur + delta) % 16u64
+    hex_chars.byte(next)
+}
+
+priv fn seed_with_byte(b: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        s[i] = b.wrapping_add(i.to_u8())
+    }
+    s
+}
+
+priv fn check_config_invariants(cfg: acr_config.AcrConfig) -> bool {
+    let f = cfg.fencing
+    let fencing_ok = f.heartbeat_interval_secs > 0
+        && f.heartbeat_interval_secs < f.hub_disconnect_timeout_secs
+        && f.hub_disconnect_timeout_secs < f.spoke_self_fence_timeout_secs
+        && f.spoke_self_fence_timeout_secs < f.hub_force_reclaim_timeout_secs
+    if !fencing_ok {
+        return false
+    }
+    if cfg.network_preset == .CloudflareOne && f.heartbeat_interval_secs >= 45 {
+        return false
+    }
+    if cfg.cluster_id.is_empty() || cfg.node_id.is_empty() {
+        return false
+    }
+    true
+}
+
+priv fn check_scaleset_no_panic(input: str) -> bool {
+    let _ = try acr_forge.parse_scaleset_messages(input)
+    let _ = try acr_forge.parse_scaleset_session(input)
+    let _ = try acr_forge.parse_jit_config(input, "fuzz-runner")
+    true
+}
+
+priv fn check_wire_json_no_panic(input: str) -> bool {
+    let jr = try std.json.decode<acr_core.JobRecord>(input)
+    let sr = try std.json.decode<acr_core.SpokeRecord>(input)
+    match jr {
+        .Ok(_) => {}
+        .Err(std.json.Bad { .. }) => {}
+    }
+    match sr {
+        .Ok(_) => {}
+        .Err(std.json.Bad { .. }) => {}
+    }
+    true
+}
+
+priv fn read_corpus_dir(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = std.sys.Fs.list(dir)?
+    let texts: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File {
+            let path = std.path.join(dir, entry.name)
+            texts.push(std.sys.Fs.read_text(path)?)
+        }
+    }
+    texts
+}
+
+priv fn sample_lease_claims(key_id: u32, spoke_fp: str) -> acr_crypto.LeaseTokenClaimsV1 {
+    let policy = acr_core.derive_cache_policy("acme/runner", "main", "pr-7", true)
+    acr_crypto.LeaseTokenClaimsV1 {
+        version: acr_crypto.TOKEN_VERSION_V1,
+        jti: "lease-fuzz-001",
+        hub_key_id: key_id,
+        job_id: "job-fuzz-100",
+        spoke_id: "spoke-fuzz-01",
+        generation: 3,
+        bound_spoke_pubkey_fp: spoke_fp.clone(),
+        repo_scope: "acme/runner",
+        is_untrusted_fork: true,
+        strict_vm_isolation: true,
+        cache_read_namespaces: policy.read_namespaces,
+        cache_write_namespace: policy.write_namespace,
+        issued_at_s: 1_700_000_000,
+        expires_at_s: 1_700_000_600,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target 1: toml_config_parser
+// ---------------------------------------------------------------------------
+
+test "fuzz: toml_config_parser never panics and enforces fencing invariants" {
+    let base_toml = """
+[node]
+mode = "hub"
+cluster_id = "fuzz-cluster"
+node_id = "hub-01"
+
+[network]
+preset = "cloudflare_one"
+hub_url = "https://hub.example.com:8443"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 30
+hub_force_reclaim_timeout_secs = 45
+auto_force_reclaim_dead_spokes = true
+
+[sandbox]
+driver = "auto"
+deny_rfc1918_egress = true
+egress_allow_endpoints = ["https://registry.example.com:443"]
+
+[[forges]]
+id = "gh"
+type = "github_scale_set"
+url = "https://api.github.com"
+scale_set_name = "acr-fuzz"
+credentials_secret_ref = "env:ACR_TOKEN"
+"""
+    verify.property(
+        verify.TrialOptions {
+            name: "toml_config_parser",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let mode = t.pick(4)
+            let candidate = match mode {
+                0 => mutate_ascii_bytes(base_toml, mut t)
+                1 => {
+                    // Arbitrary raw bytes filtered through UTF-8 validation.
+                    let raw = t.bytes(128)
+                    match try std.text.from_utf8(raw) {
+                        .Ok(s) => s
+                        .Err(_) => return true
+                    }
+                }
+                2 => t.utf8(96)
+                _ => {
+                    // Structured fencing / preset matrix fuzzing.
+                    let node_mode = match t.pick(4) {
+                        0 => "solo"
+                        1 => "hub"
+                        2 => "spoke"
+                        _ => t.ascii(12)
+                    }
+                    let preset = match t.pick(5) {
+                        0 => "solo"
+                        1 => "lan"
+                        2 => "tailscale"
+                        3 => "cloudflare_one"
+                        _ => t.ascii(16)
+                    }
+                    let hb = t.uint_span(0, 120)
+                    let hd = t.uint_span(0, 120)
+                    let sf = t.uint_span(0, 120)
+                    let fr = t.uint_span(0, 120)
+                    """
+[node]
+mode = "$node_mode"
+cluster_id = "c-${t.uint_span(0, 99)}"
+node_id = "n-${t.uint_span(0, 99)}"
+
+[network]
+preset = "$preset"
+
+[fencing]
+heartbeat_interval_secs = $hb
+hub_disconnect_timeout_secs = $hd
+spoke_self_fence_timeout_secs = $sf
+hub_force_reclaim_timeout_secs = $fr
+"""
+                }
+            }
+            match try acr_config.parse_toml(candidate) {
+                .Ok(cfg) => check_config_invariants(cfg)
+                .Err(acr_config.ConfigError { .. }) => true
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Target 2: wire_json_decode
+// ---------------------------------------------------------------------------
+
+test "fuzz: wire_json_decode rejects malformed JSON cleanly without panicking" {
+    let base_job_json = """
+{"job_id":"j1","forge_id":"f1","repo_full_name":"org/repo","required_os":"Linux","required_arch":"X86_64","required_labels":["self-hosted"],"resources":{"cpu_milli":2000,"mem_mb":4096,"disk_mb":10000},"is_untrusted_fork":true,"base_branch":"main","head_scope":"pr-1","status":"Queued","retry_count":0,"max_retries":2}
+""".trim()
+    let base_spoke_json = """
+{"spoke_id":"s1","host_os":"Linux","arch":"X86_64","driver_id":"firecracker","supports_strict_vm":true,"labels":["linux"],"total":{"cpu_milli":8000,"mem_mb":16384,"disk_mb":100000},"free":{"cpu_milli":8000,"mem_mb":16384,"disk_mb":100000},"max_darwin_vms":0,"online":true,"draining":false,"fenced":false}
+""".trim()
+    verify.property(
+        verify.TrialOptions {
+            name: "wire_json_decode",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let candidate = match t.pick(4) {
+                0 => mutate_ascii_bytes(base_job_json, mut t)
+                1 => mutate_ascii_bytes(base_spoke_json, mut t)
+                2 => t.ascii(160)
+                _ => t.utf8(120)
+            }
+            check_wire_json_no_panic(candidate)
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Target 3: scaleset_json_decode
+// ---------------------------------------------------------------------------
+
+test "fuzz: scaleset_json_decode handles arbitrary and mutated JSON without panicking" {
+    let base_msg_json = """
+{"value":[{"messageId":42,"messageType":"JobAssigned","body":{"jobId":"j-42","baseRepository":"org/repo","headRepository":"fork/repo","ref":"refs/pull/7/merge","isForkPullRequest":true,"labels":["self-hosted","linux"]}}]}
+""".trim()
+    let base_session_json = """
+{"sessionId":"sess-1","messageQueueUrl":"https://queue.example.com/1","messageQueueAccessToken":"tok-redacted"}
+""".trim()
+    let base_jit_json = """
+{"runner":{"id":1,"name":"acr-1","os":"linux","status":"online"},"encodedJITConfig":"ZmFrZQ=="}
+""".trim()
+    verify.property(
+        verify.TrialOptions {
+            name: "scaleset_json_decode",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let candidate = match t.pick(5) {
+                0 => mutate_ascii_bytes(base_msg_json, mut t)
+                1 => mutate_ascii_bytes(base_session_json, mut t)
+                2 => mutate_ascii_bytes(base_jit_json, mut t)
+                3 => t.ascii(160)
+                _ => t.utf8(120)
+            }
+            check_scaleset_no_panic(candidate)
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Target 4: token_verify_tamper
+// ---------------------------------------------------------------------------
+
+test "fuzz: token_verify_tamper always rejects mutated signatures, claims, keys, and spokes" {
+    let spoke_fp = "1111111111111111111111111111111111111111111111111111111111111111"
+    let other_fp = "2222222222222222222222222222222222222222222222222222222222222222"
+    let (ring, valid_tok) = provide { crypto.Unaudited } {
+        let sk = acr_crypto.SigningKey.from_seed(1, seed_with_byte(42))?
+        let kr = acr_crypto.KeyRing.new(sk.verifying_key())
+        let claims = sample_lease_claims(1, spoke_fp)
+        let tok = acr_crypto.sign_lease_token(sk, claims)?
+        (kr, tok)
+    }
+
+    // Sanity check: unmodified token verifies cleanly at issued_at_s.
+    provide { crypto.Unaudited } {
+        let verified = acr_crypto.verify_lease_token(ring, valid_tok, spoke_fp, 1_700_000_000)?
+        assert verified.job_id == "job-fuzz-100"
+    }
+
+    verify.property(
+        verify.TrialOptions {
+            name: "token_verify_tamper",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let tampered = valid_tok.clone()
+            let check_fp = spoke_fp.clone()
+            let check_now: i64 = 1_700_000_100
+            let strategy = t.pick(12)
+            match strategy {
+                0 => {
+                    // Flip a single hex nibble in signature_hex.
+                    let sig_bytes = std.bytes.of_str(tampered.signature_hex)
+                    let idx = t.pick(sig_bytes.len())
+                    let salt = t.uint_span(1, 15)
+                    sig_bytes[idx] = flip_hex_nibble(sig_bytes[idx], salt)
+                    tampered.signature_hex = std.text.from_utf8(sig_bytes) ?? ""
+                }
+                1 => {
+                    // Truncate signature_hex by at least 1 byte.
+                    let cut = t.pick(tampered.signature_hex.len())
+                    tampered.signature_hex = tampered.signature_hex[0..cut].clone()
+                }
+                2 => {
+                    // Append garbage character to signature_hex.
+                    let s = tampered.signature_hex.clone()
+                    s.push("0")
+                    tampered.signature_hex = s
+                }
+                3 => {
+                    // Mutate generation.
+                    let delta = t.uint_span(1, 10_000)
+                    tampered.claims.generation = tampered.claims.generation.wrapping_add(delta)
+                }
+                4 => {
+                    // Mutate job_id.
+                    let s = tampered.claims.job_id.clone()
+                    s.push("-x")
+                    tampered.claims.job_id = s
+                }
+                5 => {
+                    // Mutate cache_write_namespace toward protected branch.
+                    tampered.claims.cache_write_namespace = "protected/acme/runner/main"
+                }
+                6 => {
+                    // Mutate is_untrusted_fork flag.
+                    tampered.claims.is_untrusted_fork = !tampered.claims.is_untrusted_fork
+                }
+                7 => {
+                    // Mutate strict_vm_isolation flag.
+                    tampered.claims.strict_vm_isolation = !tampered.claims.strict_vm_isolation
+                }
+                8 => {
+                    // Wrong key_id (unknown in ring).
+                    tampered.claims.hub_key_id = t.uint_span(2, 1_000).to_u32()
+                }
+                9 => {
+                    // Cross-spoke replay (valid sig, wrong local_spoke_pubkey_fp).
+                    check_fp = other_fp.clone()
+                }
+                10 => {
+                    // Mutate expiry to past timestamp.
+                    let past_delta = t.uint_span(0, 10_000).to_i64()
+                    check_now = tampered.claims.expires_at_s + past_delta
+                }
+                _ => {
+                    // Mutate algorithm identifier.
+                    tampered.alg_id = "ed25519-tampered"
+                }
+            }
+            let res = provide { crypto.Unaudited } {
+                try acr_crypto.verify_lease_token(ring, tampered, check_fp, check_now)
+            }
+            res.is_err()
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Target 5: cache_namespace_policy
+// ---------------------------------------------------------------------------
+
+test "fuzz: cache_namespace_policy never grants untrusted forks protected write access" {
+    verify.property(
+        verify.TrialOptions {
+            name: "cache_namespace_policy",
+            trials: 256,
+            shrink_replays: 64,
+        },
+        { mut t =>
+            let repo = match t.pick(3) {
+                0 => "org/repo"
+                1 => t.ascii(32)
+                _ => t.utf8(24)
+            }
+            let base = match t.pick(4) {
+                0 => "main"
+                1 => "release/v1"
+                2 => t.ascii(20)
+                _ => t.utf8(16)
+            }
+            let head = match t.pick(5) {
+                0 => base.clone()
+                1 => "pr-42"
+                2 => "feature/test"
+                3 => t.ascii(24)
+                _ => t.utf8(16)
+            }
+            let is_fork = t.bool()
+            let policy = acr_core.derive_cache_policy(repo, base, head, is_fork)
+            let protected_ns = "protected/$repo/$base"
+
+            if is_fork {
+                // Untrusted forks must strictly write under isolated/<repo>/fork/...
+                if policy.write_namespace.starts_with("protected/") {
+                    return false
+                }
+                if !policy.write_namespace.starts_with("isolated/") {
+                    return false
+                }
+                if policy.write_namespace == protected_ns {
+                    return false
+                }
+            } else if head != base {
+                // Non-base branches also must not write to protected namespace.
+                if policy.write_namespace.starts_with("protected/") {
+                    return false
+                }
+                if !policy.write_namespace.starts_with("isolated/") {
+                    return false
+                }
+            } else {
+                // Same-repo base branch writes to its own protected namespace.
+                if policy.write_namespace != protected_ns {
+                    return false
+                }
+            }
+            true
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Seed corpus replay tests
+// ---------------------------------------------------------------------------
+
+test "corpus replay: tests/fuzz/corpus/toml seeds never panic and satisfy invariants" {
+    provide { std.sys.SystemFs } {
+        let seeds = read_corpus_dir("tests/fuzz/corpus/toml")?
+        assert !seeds.is_empty()
+        for s in seeds {
+            match try acr_config.parse_toml(s) {
+                .Ok(cfg) => assert check_config_invariants(cfg)
+                .Err(acr_config.ConfigError { .. }) => {}
+            }
+        }
+    }
+}
+
+test "corpus replay: tests/fuzz/corpus/json seeds never panic across wire and scaleset decoders" {
+    provide { std.sys.SystemFs } {
+        let seeds = read_corpus_dir("tests/fuzz/corpus/json")?
+        assert !seeds.is_empty()
+        for s in seeds {
+            assert check_wire_json_no_panic(s)
+            assert check_scaleset_no_panic(s)
+        }
+    }
+}

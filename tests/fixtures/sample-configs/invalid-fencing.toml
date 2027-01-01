@@ -1,0 +1,21 @@
+# Intentionally invalid fencing ordering: spoke_self_fence (50) > hub_force_reclaim (30)
+[node]
+mode = "hub"
+cluster_id = "invalid-fencing-cluster"
+node_id = "hub-bad-01"
+
+[network]
+preset = "lan"
+hub_listen = "127.0.0.1:8443"
+hub_url = "https://127.0.0.1:8443"
+
+[fencing]
+heartbeat_interval_secs = 5
+hub_disconnect_timeout_secs = 15
+spoke_self_fence_timeout_secs = 50
+hub_force_reclaim_timeout_secs = 30
+auto_force_reclaim_dead_spokes = true
+
+[sandbox]
+driver = "auto"
+deny_rfc1918_egress = true

@@ -1,0 +1,2405 @@
+namespace acr_sandbox
+
+// ---------------------------------------------------------------------------
+// Shared Security, Formatting, and Process Helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_job_token(driver_id: str, job_id: str) fails { SandboxError } {
+    if job_id.is_empty() || job_id == "." || job_id == ".." {
+        fail SandboxError {
+            driver: driver_id.clone(),
+            message: "invalid empty or dot job_id",
+        }
+    }
+    if job_id.contains("/") || job_id.contains("\\") || job_id.contains("..") {
+        fail SandboxError {
+            driver: driver_id.clone(),
+            message: "refused job_id containing path traversal sequence",
+        }
+    }
+    let i: u64 = 0
+    while i < job_id.len() {
+        let b = job_id.byte(i)
+        if b == 0 || b < 32 {
+            fail SandboxError {
+                driver: driver_id.clone(),
+                message: "refused job_id containing control character",
+            }
+        }
+        i += 1
+    }
+}
+
+/// Builds a canonical path-safe instance identifier `<job_id>-g<generation>`.
+pub fn build_instance_id(driver_id: str, job_id: str, generation: u64) -> str fails { SandboxError } {
+    validate_job_token(driver_id, job_id)?
+    "${job_id}-g${generation}"
+}
+
+priv fn vcpu_count_for(cpu_milli: u64) -> u64 {
+    if cpu_milli == 0 {
+        return 1
+    }
+    let rounded = (cpu_milli + 999) / 1000
+    std.num.max(rounded, 1)
+}
+
+priv fn mem_mb_for(mem_mb: u64) -> u64 {
+    if mem_mb == 0 {
+        512
+    } else {
+        mem_mb
+    }
+}
+
+priv fn disk_mb_for(disk_mb: u64) -> u64 {
+    if disk_mb == 0 {
+        2048
+    } else {
+        disk_mb
+    }
+}
+
+/// Formats millicores into decimal CPU units (e.g. `2000` -> `"2"`, `1500` -> `"1.5"`, `250` -> `"0.25"`).
+pub fn format_cpu_units(cpu_milli: u64) -> str {
+    let eff = if cpu_milli == 0 { 1000 } else { cpu_milli }
+    let whole = eff / 1000
+    let rem = eff % 1000
+    if rem == 0 {
+        return "$whole"
+    }
+    if rem % 100 == 0 {
+        return "${whole}.${rem / 100}"
+    }
+    if rem % 10 == 0 {
+        let two = rem / 10
+        if two < 10 {
+            return "${whole}.0${two}"
+        }
+        return "${whole}.${two}"
+    }
+    if rem < 10 {
+        return "${whole}.00${rem}"
+    }
+    if rem < 100 {
+        return "${whole}.0${rem}"
+    }
+    "${whole}.${rem}"
+}
+
+priv fn cpu_quota_percent_for(cpu_milli: u64) -> u64 {
+    let eff = if cpu_milli == 0 { 1000 } else { cpu_milli }
+    std.num.max(eff / 10, 10)
+}
+
+priv fn contains_id(ids: [str], target: str) -> bool {
+    for item in ids {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sanitize_image_slug(image_ref: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < image_ref.len() {
+        let b = image_ref.byte(i)
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 45
+            || b == 46
+            || b == 95
+        if ok {
+            out.push(image_ref[i..i + 1])
+        } else {
+            out.push("_")
+        }
+        i += 1
+    }
+    out
+}
+
+/// Writes sensitive material (such as a JIT runner token) into a `0600` owner-only file.
+/// Never logs or embeds `secret_text` in any error message.
+priv fn write_secret_file_0600(driver_id: str, path: str, secret_text: str) needs { std.sys.Fs } fails { SandboxError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .Truncate, 0o600) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to open 0600 secret file at $path",
+        }
+    }
+    let chmod_res = try std.sys.set_file_mode(fd, 0o600)
+    if chmod_res is .Err(std.sys.IoError { kind, .. }) {
+        match kind {
+            .Other { .. } => {}
+            _ => {
+                let _closed = (try std.sys.Fs.close(move fd)).is_ok()
+                fail SandboxError {
+                    driver: driver_id.clone(),
+                    message: "failed to enforce 0600 mode on secret file at $path",
+                }
+            }
+        }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(secret_text).view_of())
+    let close_res = try std.sys.Fs.close(move fd)
+    if write_res.is_err() || close_res.is_err() {
+        fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to write 0600 secret file at $path",
+        }
+    }
+}
+
+priv fn write_plain_file(driver_id: str, path: str, content: str) needs { std.sys.Fs } fails { SandboxError } {
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to write file $path",
+        }
+    }
+}
+
+priv fn ensure_private_dir(driver_id: str, parent_dir: str, instance_dir: str) needs { std.sys.Fs } fails { SandboxError } {
+    std.sys.Fs.make_dir_all(parent_dir) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to create state directory $parent_dir",
+        }
+    }
+    let exists = std.sys.Fs.exists(instance_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if exists {
+        remove_path_idempotent(instance_dir)
+    }
+    std.sys.Fs.create_dir_mode(instance_dir, 0o700) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to create isolated 0700 sandbox directory $instance_dir",
+        }
+    }
+}
+
+priv fn create_sparse_disk(driver_id: str, disk_path: str, size_mb: u64) needs { std.sys.Fs } fails { SandboxError } {
+    let os_path = std.path.OsPath.from_str(disk_path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .Truncate, 0o600) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to create ephemeral disk $disk_path",
+        }
+    }
+    let trunc_res = try std.sys.Fs.truncate(fd, size_mb * 1024 * 1024)
+    let close_res = try std.sys.Fs.close(move fd)
+    if trunc_res.is_err() || close_res.is_err() {
+        fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to size ephemeral disk $disk_path",
+        }
+    }
+}
+
+priv fn spawn_detached_daemon(driver_id: str, cmd: std.sys.Command, pid_file_path: str) -> u32 needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "failed to spawn sandbox process '${cmd.program}'",
+        }
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p
+        .Err(std.sys.IoDetachError { child: leftover, .. }) => {
+            leftover.abort()
+            fail SandboxError {
+                driver: driver_id.clone(),
+                message: "failed to detach sandbox process '${cmd.program}'",
+            }
+        }
+    }
+    write_plain_file(driver_id, pid_file_path, "$pid")?
+    pid
+}
+
+priv fn kill_pid_file_idempotent(pid_file_path: str) needs { std.sys.Fs, std.sys.Process } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(pid_file_path)
+    if text_opt is .Some(raw) {
+        let trimmed = raw.trim()
+        let pid_opt: Option<u64> = try std.num.parse_u64(trimmed)
+        if pid_opt is .Some(pid) {
+            if pid > 0 {
+                let _signaled = (try std.sys.Process.kill(pid, 9)).is_ok()
+            }
+        }
+    }
+    remove_path_idempotent(pid_file_path)
+}
+
+priv fn status_from_pid_or_exit_files(instance_dir: str, pid_file_path: str, exit_file_path: str) -> SandboxState needs { std.sys.Fs, std.sys.Process } {
+    let dir_exists = std.sys.Fs.exists(instance_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !dir_exists {
+        return .Dead
+    }
+    let exit_opt: Option<str> = try std.sys.Fs.read_text(exit_file_path)
+    if exit_opt is .Some(raw_code) {
+        let parsed: Option<i32> = try std.num.parse_i32(raw_code.trim())
+        if parsed is .Some(code) {
+            return .Exited { code: code }
+        }
+        return .Exited { code: -1 }
+    }
+    let pid_text: Option<str> = try std.sys.Fs.read_text(pid_file_path)
+    if pid_text is .Some(raw_pid) {
+        let pid_opt: Option<u64> = try std.num.parse_u64(raw_pid.trim())
+        if pid_opt is .Some(pid) {
+            if pid > 0 && (try std.sys.Process.kill(pid, 0)).is_ok() {
+                return .Running
+            }
+        }
+        return .Exited { code: 0 }
+    }
+    .Dead
+}
+
+priv fn exit_to_i32(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn remove_path_idempotent(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let tree_res = try std.sys.Fs.remove_tree(path)
+    if tree_res is .Err(std.sys.IoError { kind, .. }) {
+        match kind {
+            .NotFound => return
+            .NotDir => {
+                let _removed_file = (try std.sys.Fs.remove(path)).is_ok()
+            }
+            _ => {
+                let _fallback = (try std.sys.Fs.remove(path)).is_ok()
+            }
+        }
+    }
+}
+
+priv fn run_teardown_command_idempotent(driver_id: str, cmd: std.sys.Command) needs { std.sys.Process } fails { SandboxError } {
+    let res = try std.sys.Process.run_status(cmd)
+    if res is .Err(std.sys.IoError { kind, .. }) {
+        match kind {
+            .NotFound => return
+            _ => fail SandboxError {
+                driver: driver_id.clone(),
+                message: "teardown command '${cmd.program}' failed due to OS error",
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. FirecrackerConfig & FirecrackerDriver (Linux KVM & BloodVM)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct FirecrackerBootSource {
+    pub kernel_image_path: str,
+    pub boot_args: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FirecrackerDrive {
+    pub drive_id: str,
+    pub path_on_host: str,
+    pub is_root_device: bool,
+    pub is_read_only: bool,
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub struct FirecrackerMachineConfig {
+    pub vcpu_count: u64,
+    pub mem_size_mib: u64,
+    pub smt: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FirecrackerVsock {
+    pub guest_cid: u64,
+    pub uds_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FirecrackerVmJson {
+    @std.Json(rename: "boot-source")
+    pub boot_source: FirecrackerBootSource,
+    pub drives: Vec<FirecrackerDrive>,
+    @std.Json(rename: "machine-config")
+    pub machine_config: FirecrackerMachineConfig,
+    pub vsock: FirecrackerVsock,
+}
+
+/// Generates a valid Firecracker / BloodVM `--config-file` JSON payload
+/// containing `boot-source`, `drives` (RO squashfs + RW scratch), `machine-config`, and `vsock`.
+pub fn render_firecracker_vm_json(
+    spec: SandboxSpec,
+    kernel_path: str,
+    rootfs_path: str,
+    rw_disk_path: str,
+) -> str {
+    let vcpus = vcpu_count_for(spec.resources.cpu_milli)
+    let mem_mib = mem_mb_for(spec.resources.mem_mb)
+    let guest_cid = 3 + (spec.generation % 4096)
+    let boot_args = "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init acr_job=${spec.job_id} acr_gen=${spec.generation}"
+    let doc = FirecrackerVmJson {
+        boot_source: FirecrackerBootSource {
+            kernel_image_path: kernel_path.clone(),
+            boot_args: boot_args,
+        },
+        drives: [
+            FirecrackerDrive {
+                drive_id: "rootfs",
+                path_on_host: rootfs_path.clone(),
+                is_root_device: true,
+                is_read_only: true,
+            },
+            FirecrackerDrive {
+                drive_id: "ephemeral_rw",
+                path_on_host: rw_disk_path.clone(),
+                is_root_device: false,
+                is_read_only: false,
+            },
+        ],
+        machine_config: FirecrackerMachineConfig {
+            vcpu_count: vcpus,
+            mem_size_mib: mem_mib,
+            smt: false,
+        },
+        vsock: FirecrackerVsock {
+            guest_cid: guest_cid,
+            uds_path: "${rw_disk_path}.vsock",
+        },
+    }
+    std.json.encode(doc)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FirecrackerConfig {
+    pub vmm_binary: str = "firecracker",
+    pub kernel_path: str = "/var/lib/acr/vmlinux",
+    pub rootfs_dir: str = "/var/lib/acr/images",
+    pub state_dir: str = "/run/acr/firecracker",
+    pub apply_nftables: bool = false,
+}
+
+pub fn FirecrackerConfig.default_linux() -> FirecrackerConfig {
+    FirecrackerConfig {
+        vmm_binary: "firecracker",
+        kernel_path: "/var/lib/acr/vmlinux",
+        rootfs_dir: "/var/lib/acr/images",
+        state_dir: "/run/acr/firecracker",
+        apply_nftables: false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct FirecrackerDriver {
+    pub config: FirecrackerConfig,
+}
+
+pub fn FirecrackerDriver.new(config: FirecrackerConfig) -> FirecrackerDriver {
+    FirecrackerDriver { config: config.clone() }
+}
+
+pub fn FirecrackerDriver.default_linux() -> FirecrackerDriver {
+    FirecrackerDriver { config: FirecrackerConfig.default_linux() }
+}
+
+pub fn FirecrackerDriver.is_bloodvm(d: FirecrackerDriver) -> bool {
+    d.config.vmm_binary == "bloodvm" || d.config.vmm_binary.ends_with("/bloodvm")
+}
+
+pub fn FirecrackerDriver.capabilities(d: FirecrackerDriver) -> DriverCapabilities {
+    if d.is_bloodvm() {
+        capabilities_for(.BloodVm)
+    } else {
+        capabilities_for(.Firecracker)
+    }
+}
+
+pub fn FirecrackerDriver.validate_spec(d: FirecrackerDriver, spec: SandboxSpec) fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+}
+
+pub fn FirecrackerDriver.build_launch_command(
+    d: FirecrackerDriver,
+    api_sock_path: str,
+    config_json_path: str,
+) -> std.sys.Command {
+    let cmd = std.sys.command(d.config.vmm_binary)
+    cmd.args.push("--api-sock")
+    cmd.args.push(api_sock_path.clone())
+    cmd.args.push("--config-file")
+    cmd.args.push(config_json_path.clone())
+    cmd
+}
+
+pub fn FirecrackerDriver.stop_process(_d: FirecrackerDriver, pid_file_path: str) needs { std.sys.Fs, std.sys.Process } {
+    kill_pid_file_idempotent(pid_file_path)
+}
+
+pub fn FirecrackerDriver.prepare_image(
+    d: FirecrackerDriver,
+    image_ref: str,
+) -> str fails { SandboxError } {
+    if image_ref.is_empty() {
+        fail SandboxError {
+            driver: d.capabilities().id,
+            message: "empty image_ref for microVM rootfs",
+        }
+    }
+    if image_ref.starts_with("/") {
+        return image_ref.clone()
+    }
+    let slug = sanitize_image_slug(image_ref)
+    std.path.join(d.config.rootfs_dir, "${slug}.squashfs")
+}
+
+pub fn FirecrackerDriver.create_and_start(
+    d: FirecrackerDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let caps = d.capabilities()
+    validate_driver_for_spec(caps, spec)?
+    let instance_id = build_instance_id(caps.id, spec.job_id, spec.generation)?
+    let rootfs_path = d.prepare_image(spec.image_ref)?
+    let inst_dir = std.path.join(d.config.state_dir, instance_id)
+    ensure_private_dir(caps.id, d.config.state_dir, inst_dir)?
+
+    let rw_disk_path = std.path.join(inst_dir, "ephemeral.ext4")
+    let api_sock_path = std.path.join(inst_dir, "vmm.sock")
+    let cfg_json_path = std.path.join(inst_dir, "vm-config.json")
+    let nft_path = std.path.join(inst_dir, "egress.nft")
+    let jit_path = std.path.join(inst_dir, "jit.secret")
+    let pid_path = std.path.join(inst_dir, "vmm.pid")
+
+    write_secret_file_0600(caps.id, jit_path, spec.jit_config_redacted.expose().to_owned())?
+    write_plain_file(caps.id, nft_path, render_nftables_egress_fence(spec.egress_fence))?
+    create_sparse_disk(caps.id, rw_disk_path, disk_mb_for(spec.resources.disk_mb))?
+
+    let vm_json = render_firecracker_vm_json(spec, d.config.kernel_path, rootfs_path, rw_disk_path)
+    write_plain_file(caps.id, cfg_json_path, vm_json)?
+
+    if d.config.apply_nftables {
+        let nft_cmd = std.sys.command("nft")
+        nft_cmd.args.push("-f")
+        nft_cmd.args.push(nft_path)
+        let nft_res: Option<std.sys.Output> = try std.sys.Process.run(nft_cmd)
+        if nft_res.is_none() {
+            remove_path_idempotent(inst_dir)
+            fail SandboxError {
+                driver: caps.id.clone(),
+                message: "failed to apply fail-closed nftables egress fence prior to VM boot",
+            }
+        }
+    }
+
+    let launch_cmd = d.build_launch_command(api_sock_path, cfg_json_path)
+    let launch_res = try spawn_detached_daemon(caps.id, launch_cmd, pid_path)
+    if launch_res is .Err(err) {
+        remove_path_idempotent(inst_dir)
+        fail err
+    }
+
+    SandboxHandle {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        driver_id: caps.id,
+        instance_id: instance_id,
+        socket_path: api_sock_path,
+        ephemeral_disk_path: rw_disk_path,
+    }
+}
+
+pub fn FirecrackerDriver.status(
+    d: FirecrackerDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token(d.capabilities().id, handle.instance_id)?
+    let inst_dir = std.path.join(d.config.state_dir, handle.instance_id)
+    let pid_path = std.path.join(inst_dir, "vmm.pid")
+    let exit_path = std.path.join(inst_dir, "vmm.exit")
+    status_from_pid_or_exit_files(inst_dir, pid_path, exit_path)
+}
+
+pub fn FirecrackerDriver.destroy_fenced(
+    d: FirecrackerDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token(d.capabilities().id, handle.instance_id)?
+    let inst_dir = std.path.join(d.config.state_dir, handle.instance_id)
+    let pid_path = std.path.join(inst_dir, "vmm.pid")
+    d.stop_process(pid_path)
+    remove_path_idempotent(handle.socket_path)
+    remove_path_idempotent("${handle.ephemeral_disk_path}.vsock")
+    remove_path_idempotent(handle.ephemeral_disk_path)
+    remove_path_idempotent(inst_dir)
+}
+
+pub fn FirecrackerDriver.sweep_orphans(
+    d: FirecrackerDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let dir_exists = std.sys.Fs.exists(d.config.state_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !dir_exists {
+        return SweepReport { checked: 0, destroyed: 0 }
+    }
+    let entries = std.sys.Fs.list(d.config.state_dir) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: d.capabilities().id,
+            message: "failed to list Firecracker state_dir ${d.config.state_dir}",
+        }
+    }
+    let checked: u64 = 0
+    let destroyed: u64 = 0
+    for entry in entries {
+        checked += 1
+        if !contains_id(known_active_ids, entry.name) {
+            let inst_dir = std.path.join(d.config.state_dir, entry.name)
+            let synth = SandboxHandle {
+                job_id: entry.name.clone(),
+                generation: 0,
+                driver_id: d.capabilities().id,
+                instance_id: entry.name.clone(),
+                socket_path: std.path.join(inst_dir, "vmm.sock"),
+                ephemeral_disk_path: std.path.join(inst_dir, "ephemeral.ext4"),
+            }
+            d.destroy_fenced(synth)?
+            destroyed += 1
+        }
+    }
+    SweepReport { checked: checked, destroyed: destroyed }
+}
+
+// ---------------------------------------------------------------------------
+// 2. DarwinVzDriver (Mac mini Apple Silicon Virtualization.framework + APFS)
+// ---------------------------------------------------------------------------
+
+/// Builds `cp -c <base_path> <ephemeral_path>` arguments for instant APFS `clonefile(2)` CoW cloning.
+pub fn build_apfs_clone_args(base_path: str, ephemeral_path: str) -> Vec<str> {
+    ["-c", base_path.clone(), ephemeral_path.clone()]
+}
+
+/// Builds the `cp -c <base_path> <ephemeral_path>` APFS zero-copy clone command.
+pub fn build_apfs_clone_command(base_path: str, ephemeral_path: str) -> std.sys.Command {
+    let cmd = std.sys.command("cp")
+    cmd.args = build_apfs_clone_args(base_path, ephemeral_path)
+    cmd
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DarwinVzDriver {
+    pub vz_helper_binary: str = "acr-vz-helper",
+    pub base_images_dir: str = "/var/lib/acr/vz-bases",
+    pub clones_dir: str = "/var/lib/acr/vz-clones",
+    pub active_darwin_vms: u64 = 0,
+}
+
+pub fn DarwinVzDriver.new(base_images_dir: str, clones_dir: str) -> DarwinVzDriver {
+    DarwinVzDriver {
+        vz_helper_binary: "acr-vz-helper",
+        base_images_dir: base_images_dir.clone(),
+        clones_dir: clones_dir.clone(),
+        active_darwin_vms: 0,
+    }
+}
+
+pub fn DarwinVzDriver.default_macos() -> DarwinVzDriver {
+    DarwinVzDriver.new("/var/lib/acr/vz-bases", "/var/lib/acr/vz-clones")
+}
+
+pub fn DarwinVzDriver.capabilities(_d: DarwinVzDriver) -> DriverCapabilities {
+    capabilities_for(.DarwinVz)
+}
+
+pub fn DarwinVzDriver.build_clone_command(
+    _d: DarwinVzDriver,
+    base_path: str,
+    ephemeral_path: str,
+) -> std.sys.Command {
+    build_apfs_clone_command(base_path, ephemeral_path)
+}
+
+priv fn count_on_disk_darwin_clones(clones_dir: str) -> u64 needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(clones_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return 0
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(clones_dir)
+    let .Some(entries) = entries_opt else { return 0 }
+    let count: u64 = 0
+    for entry in entries {
+        let marker = std.path.join(std.path.join(clones_dir, entry.name), "guest-os.txt")
+        let text_opt: Option<str> = try std.sys.Fs.read_text(marker)
+        if text_opt is .Some(os_tag) {
+            if os_tag.trim() == "darwin" {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Enforces `validate_driver_for_spec` plus the hard Apple SLA cap `APPLE_MAX_DARWIN_VMS = 2`
+/// on concurrent macOS guests (while permitting surplus Linux ARM64 guests on the same Mac mini).
+pub fn DarwinVzDriver.validate_darwin_slot(
+    d: DarwinVzDriver,
+    spec: SandboxSpec,
+    on_disk_darwin_vms: u64,
+) fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+    if spec.guest_os == .Darwin {
+        if d.active_darwin_vms >= acr_core.APPLE_MAX_DARWIN_VMS
+            || on_disk_darwin_vms >= acr_core.APPLE_MAX_DARWIN_VMS
+        {
+            fail SandboxError {
+                driver: "darwin_vz",
+                message: "refused Darwin VM launch: APPLE_MAX_DARWIN_VMS (${acr_core.APPLE_MAX_DARWIN_VMS}) concurrent macOS guest limit reached",
+            }
+        }
+    }
+}
+
+pub fn DarwinVzDriver.prepare_image(
+    d: DarwinVzDriver,
+    image_ref: str,
+) -> str fails { SandboxError } {
+    if image_ref.is_empty() {
+        fail SandboxError {
+            driver: "darwin_vz",
+            message: "empty image_ref for Apple Virtualization base image",
+        }
+    }
+    if image_ref.starts_with("/") {
+        return image_ref.clone()
+    }
+    let slug = sanitize_image_slug(image_ref)
+    std.path.join(d.base_images_dir, "${slug}.raw")
+}
+
+pub fn DarwinVzDriver.create_and_start(
+    d: DarwinVzDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let on_disk_darwin = count_on_disk_darwin_clones(d.clones_dir)
+    d.validate_darwin_slot(spec, on_disk_darwin)?
+    let instance_id = build_instance_id("darwin_vz", spec.job_id, spec.generation)?
+    let base_disk_path = d.prepare_image(spec.image_ref)?
+    let bundle_dir = std.path.join(d.clones_dir, instance_id)
+    ensure_private_dir("darwin_vz", d.clones_dir, bundle_dir)?
+
+    let ephemeral_disk = std.path.join(bundle_dir, "disk.raw")
+    let vsock_path = std.path.join(bundle_dir, "vz.vsock")
+    let jit_path = std.path.join(bundle_dir, "jit.secret")
+    let os_marker_path = std.path.join(bundle_dir, "guest-os.txt")
+    let pid_path = std.path.join(bundle_dir, "vz.pid")
+
+    let guest_tag = match spec.guest_os {
+        .Darwin => "darwin"
+        .Linux => "linux"
+    }
+    write_plain_file("darwin_vz", os_marker_path, guest_tag)?
+    write_secret_file_0600("darwin_vz", jit_path, spec.jit_config_redacted.expose().to_owned())?
+
+    let clone_cmd = d.build_clone_command(base_disk_path, ephemeral_disk)
+    let clone_res: Option<std.sys.Output> = try std.sys.Process.run(clone_cmd)
+    if clone_res.is_none() {
+        remove_path_idempotent(bundle_dir)
+        fail SandboxError {
+            driver: "darwin_vz",
+            message: "APFS CoW clone (cp -c) failed for base image",
+        }
+    }
+
+    let vz_cmd = std.sys.command(d.vz_helper_binary)
+    vz_cmd.args.push("--bundle")
+    vz_cmd.args.push(bundle_dir.clone())
+    vz_cmd.args.push("--disk")
+    vz_cmd.args.push(ephemeral_disk.clone())
+    vz_cmd.args.push("--guest-os")
+    vz_cmd.args.push(guest_tag)
+    vz_cmd.args.push("--cpus")
+    vz_cmd.args.push("${vcpu_count_for(spec.resources.cpu_milli)}")
+    vz_cmd.args.push("--memory-mb")
+    vz_cmd.args.push("${mem_mb_for(spec.resources.mem_mb)}")
+    vz_cmd.args.push("--vsock")
+    vz_cmd.args.push(vsock_path.clone())
+
+    let launch_res = try spawn_detached_daemon("darwin_vz", vz_cmd, pid_path)
+    if launch_res is .Err(err) {
+        remove_path_idempotent(bundle_dir)
+        fail err
+    }
+
+    SandboxHandle {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        driver_id: "darwin_vz",
+        instance_id: instance_id,
+        socket_path: vsock_path,
+        ephemeral_disk_path: ephemeral_disk,
+    }
+}
+
+pub fn DarwinVzDriver.status(
+    d: DarwinVzDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("darwin_vz", handle.instance_id)?
+    let bundle_dir = std.path.join(d.clones_dir, handle.instance_id)
+    let pid_path = std.path.join(bundle_dir, "vz.pid")
+    let exit_path = std.path.join(bundle_dir, "vz.exit")
+    status_from_pid_or_exit_files(bundle_dir, pid_path, exit_path)
+}
+
+pub fn DarwinVzDriver.destroy_fenced(
+    d: DarwinVzDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("darwin_vz", handle.instance_id)?
+    let bundle_dir = std.path.join(d.clones_dir, handle.instance_id)
+    let pid_path = std.path.join(bundle_dir, "vz.pid")
+    kill_pid_file_idempotent(pid_path)
+    remove_path_idempotent(handle.socket_path)
+    remove_path_idempotent(handle.ephemeral_disk_path)
+    remove_path_idempotent(bundle_dir)
+}
+
+pub fn DarwinVzDriver.sweep_orphans(
+    d: DarwinVzDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let dir_exists = std.sys.Fs.exists(d.clones_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !dir_exists {
+        return SweepReport { checked: 0, destroyed: 0 }
+    }
+    let entries = std.sys.Fs.list(d.clones_dir) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: "darwin_vz",
+            message: "failed to list DarwinVz clones_dir ${d.clones_dir}",
+        }
+    }
+    let checked: u64 = 0
+    let destroyed: u64 = 0
+    for entry in entries {
+        checked += 1
+        if !contains_id(known_active_ids, entry.name) {
+            let bundle_dir = std.path.join(d.clones_dir, entry.name)
+            let synth = SandboxHandle {
+                job_id: entry.name.clone(),
+                generation: 0,
+                driver_id: "darwin_vz",
+                instance_id: entry.name.clone(),
+                socket_path: std.path.join(bundle_dir, "vz.vsock"),
+                ephemeral_disk_path: std.path.join(bundle_dir, "disk.raw"),
+            }
+            d.destroy_fenced(synth)?
+            destroyed += 1
+        }
+    }
+    SweepReport { checked: checked, destroyed: destroyed }
+}
+
+// ---------------------------------------------------------------------------
+// 3. OciDriver (docker / podman / Apple container + krun / kata / runsc)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when the configured OCI runtime provides microVM or user-space kernel isolation.
+pub fn is_isolated_oci_runtime(runtime: str) -> bool {
+    match runtime {
+        "krun" | "kata" | "kata-runtime" | "kata-fc" | "kata-qemu" | "runsc" => true
+        _ => false
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OciDriver {
+    pub binary: str = "docker",
+    pub runtime: str = "",
+    pub network_mode: str = "none",
+    pub state_dir: str = "/tmp/acr-oci",
+}
+
+pub fn OciDriver.new(binary: str, runtime: str) -> OciDriver {
+    OciDriver {
+        binary: binary.clone(),
+        runtime: runtime.clone(),
+        network_mode: "none",
+        state_dir: "/tmp/acr-oci",
+    }
+}
+
+pub fn OciDriver.default_docker() -> OciDriver {
+    OciDriver.new("docker", "")
+}
+
+pub fn OciDriver.capabilities(d: OciDriver) -> DriverCapabilities {
+    let base = capabilities_for(.Oci)
+    if is_isolated_oci_runtime(d.runtime) {
+        return DriverCapabilities {
+            kind: .Oci,
+            id: "oci",
+            isolation_tier: .MicroVm,
+            untrusted_fork_safe: true,
+            supports_dind: false,
+            supports_snapshots: false,
+            supports_vsock: false,
+            max_darwin_vms: 0,
+            summary: "Hardened OCI container (${d.binary} --runtime=${d.runtime}; isolated kernel/microVM)",
+        }
+    }
+    base
+}
+
+pub fn OciDriver.build_run_args(
+    d: OciDriver,
+    spec: SandboxSpec,
+    container_name: str,
+    jit_file_path: str,
+) -> Vec<str> {
+    let mem_mb = mem_mb_for(spec.resources.mem_mb)
+    let cpus = format_cpu_units(spec.resources.cpu_milli)
+    let net = if d.network_mode.is_empty() || d.network_mode == "none" {
+        "none"
+    } else if d.network_mode == "egress" && !spec.egress_fence.bridge_iface.is_empty() {
+        spec.egress_fence.bridge_iface.clone()
+    } else {
+        d.network_mode.clone()
+    }
+    let strict_str = if spec.strict_vm_isolation { "true" } else { "false" }
+
+    let args: Vec<str> = [
+        "run",
+        "-d",
+        "--name",
+        container_name.clone(),
+        "--rm",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=512",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=256m",
+    ]
+    if !d.runtime.is_empty() {
+        args.push("--runtime=${d.runtime}")
+    }
+    args.push("--memory=${mem_mb}m")
+    args.push("--memory-swap=${mem_mb}m")
+    args.push("--cpus=$cpus")
+    args.push("--network=$net")
+    args.push("-v")
+    args.push("${jit_file_path}:/run/secrets/acr_jit:ro")
+    args.push("-e")
+    args.push("ACR_JOB_ID=${spec.job_id}")
+    args.push("-e")
+    args.push("ACR_GENERATION=${spec.generation}")
+    args.push("-e")
+    args.push("ACR_JIT_FILE=/run/secrets/acr_jit")
+    args.push("-e")
+    args.push("ACR_CACHE_URL=${spec.cache_url}")
+    args.push("-e")
+    args.push("ACR_STRICT_VM=$strict_str")
+    args.push("--label")
+    args.push("acr.managed=true")
+    args.push("--label")
+    args.push("acr.instance=$container_name")
+    args.push(spec.image_ref.clone())
+    args
+}
+
+pub fn OciDriver.build_run_command(
+    d: OciDriver,
+    spec: SandboxSpec,
+    container_name: str,
+    jit_file_path: str,
+) -> std.sys.Command {
+    let cmd = std.sys.command(d.binary)
+    cmd.args = d.build_run_args(spec, container_name, jit_file_path)
+    cmd
+}
+
+pub fn OciDriver.build_rm_args(container_name: str) -> Vec<str> {
+    ["rm", "-f", container_name.clone()]
+}
+
+pub fn OciDriver.prepare_image(
+    d: OciDriver,
+    image_ref: str,
+) -> str needs { std.sys.Process } fails { SandboxError } {
+    if image_ref.is_empty() {
+        fail SandboxError {
+            driver: "oci",
+            message: "empty OCI image_ref",
+        }
+    }
+    let cmd = std.sys.command(d.binary)
+    cmd.args = ["pull", image_ref.clone()]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        fail SandboxError {
+            driver: "oci",
+            message: "${d.binary} pull failed for image '$image_ref'",
+        }
+    }
+    image_ref.clone()
+}
+
+pub fn OciDriver.create_and_start(
+    d: OciDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+    let base_id = build_instance_id("oci", spec.job_id, spec.generation)?
+    let container_name = "acr-$base_id"
+    let inst_dir = std.path.join(d.state_dir, container_name)
+    ensure_private_dir("oci", d.state_dir, inst_dir)?
+
+    let jit_path = std.path.join(inst_dir, "jit.secret")
+    write_secret_file_0600("oci", jit_path, spec.jit_config_redacted.expose().to_owned())?
+
+    let cmd = d.build_run_command(spec, container_name, jit_path)
+    let run_out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            remove_path_idempotent(inst_dir)
+            fail SandboxError {
+                driver: "oci",
+                message: "failed to execute OCI binary '${d.binary}'",
+            }
+        }
+    }
+    if exit_to_i32(run_out.status) != 0 {
+        remove_path_idempotent(inst_dir)
+        fail SandboxError {
+            driver: "oci",
+            message: "${d.binary} run failed with non-zero status",
+        }
+    }
+
+    SandboxHandle {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        driver_id: "oci",
+        instance_id: container_name,
+        socket_path: "",
+        ephemeral_disk_path: inst_dir,
+    }
+}
+
+pub fn OciDriver.status(
+    d: OciDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Process } fails { SandboxError } {
+    validate_job_token("oci", handle.instance_id)?
+    let cmd = std.sys.command(d.binary)
+    cmd.args = ["inspect", "--format", "{{.State.Status}}:{{.State.ExitCode}}", handle.instance_id.clone()]
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: "oci",
+            message: "failed to execute '${d.binary} inspect'",
+        }
+    }
+    if exit_to_i32(out.status) != 0 {
+        return .Dead
+    }
+    let line = out.stdout.trim()
+    if line.starts_with("running:") {
+        return .Running
+    }
+    if line.starts_with("created:") || line.starts_with("restarting:") {
+        return .Starting
+    }
+    if line.starts_with("exited:") {
+        let code_str = line[7..line.len()]
+        let parsed: Option<i32> = try std.num.parse_i32(code_str)
+        return .Exited { code: parsed.unwrap_or(0) }
+    }
+    .Dead
+}
+
+pub fn OciDriver.destroy_fenced(
+    d: OciDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("oci", handle.instance_id)?
+    let cmd = std.sys.command(d.binary)
+    cmd.args = OciDriver.build_rm_args(handle.instance_id)
+    run_teardown_command_idempotent("oci", cmd)?
+    remove_path_idempotent(handle.ephemeral_disk_path)
+    remove_path_idempotent(std.path.join(d.state_dir, handle.instance_id))
+}
+
+pub fn OciDriver.sweep_orphans(
+    d: OciDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let cmd = std.sys.command(d.binary)
+    cmd.args = ["ps", "-a", "--filter", "label=acr.managed=true", "--format", "{{.Names}}"]
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return SweepReport { checked: 0, destroyed: 0 }
+    }
+    if exit_to_i32(out.status) != 0 {
+        return SweepReport { checked: 0, destroyed: 0 }
+    }
+    let checked: u64 = 0
+    let destroyed: u64 = 0
+    for raw_line in out.stdout.lines() {
+        let name = raw_line.trim()
+        if !name.is_empty() {
+            checked += 1
+            if !contains_id(known_active_ids, name) {
+                let synth = SandboxHandle {
+                    job_id: name.clone(),
+                    generation: 0,
+                    driver_id: "oci",
+                    instance_id: name.clone(),
+                    socket_path: "",
+                    ephemeral_disk_path: std.path.join(d.state_dir, name),
+                }
+                d.destroy_fenced(synth)?
+                destroyed += 1
+            }
+        }
+    }
+    SweepReport { checked: checked, destroyed: destroyed }
+}
+
+// ---------------------------------------------------------------------------
+// 4. IncusDriver (Week-1 Home-Lab LXC & QEMU --vm Bridge)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct IncusDriver {
+    pub binary: str = "incus",
+    pub socket_path: str = "/var/lib/incus/unix.socket",
+    pub profile: str = "incusci0",
+    pub use_vm: bool = false,
+    pub state_dir: str = "/run/acr/incus",
+}
+
+pub fn IncusDriver.new(use_vm: bool) -> IncusDriver {
+    IncusDriver {
+        binary: "incus",
+        socket_path: "/var/lib/incus/unix.socket",
+        profile: "incusci0",
+        use_vm: use_vm,
+        state_dir: "/run/acr/incus",
+    }
+}
+
+pub fn IncusDriver.capabilities(d: IncusDriver) -> DriverCapabilities {
+    if d.use_vm {
+        return DriverCapabilities {
+            kind: .Incus,
+            id: "incus",
+            isolation_tier: .FullVm,
+            untrusted_fork_safe: true,
+            supports_dind: true,
+            supports_snapshots: true,
+            supports_vsock: true,
+            max_darwin_vms: 0,
+            summary: "Incus ephemeral hardware VM (incus launch --ephemeral --vm + incusci0 nftables fence)",
+        }
+    }
+    capabilities_for(.Incus)
+}
+
+pub fn IncusDriver.build_launch_args(
+    d: IncusDriver,
+    spec: SandboxSpec,
+    instance_name: str,
+) -> Vec<str> {
+    let vcpus = vcpu_count_for(spec.resources.cpu_milli)
+    let mem_mb = mem_mb_for(spec.resources.mem_mb)
+    let strict_str = if spec.strict_vm_isolation { "true" } else { "false" }
+
+    let args: Vec<str> = [
+        "launch",
+        spec.image_ref.clone(),
+        instance_name.clone(),
+        "--ephemeral",
+    ]
+    if d.use_vm {
+        args.push("--vm")
+    }
+    if !d.profile.is_empty() {
+        args.push("--profile")
+        args.push(d.profile.clone())
+    }
+    args.push("-c")
+    args.push("limits.cpu=$vcpus")
+    args.push("-c")
+    args.push("limits.memory=${mem_mb}MiB")
+    if !d.use_vm {
+        args.push("-c")
+        args.push("security.privileged=false")
+        args.push("-c")
+        args.push("security.nesting=false")
+    }
+    args.push("-c")
+    args.push("environment.ACR_JOB_ID=${spec.job_id}")
+    args.push("-c")
+    args.push("environment.ACR_GENERATION=${spec.generation}")
+    args.push("-c")
+    args.push("environment.ACR_JIT_FILE=/run/secrets/acr_jit")
+    args.push("-c")
+    args.push("environment.ACR_CACHE_URL=${spec.cache_url}")
+    args.push("-c")
+    args.push("environment.ACR_STRICT_VM=$strict_str")
+    args
+}
+
+pub fn IncusDriver.build_delete_args(instance_name: str) -> Vec<str> {
+    ["delete", "--force", instance_name.clone()]
+}
+
+pub fn IncusDriver.prepare_image(
+    _d: IncusDriver,
+    image_ref: str,
+) -> str fails { SandboxError } {
+    if image_ref.is_empty() {
+        fail SandboxError {
+            driver: "incus",
+            message: "empty Incus image alias",
+        }
+    }
+    image_ref.clone()
+}
+
+pub fn IncusDriver.create_and_start(
+    d: IncusDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+    let base_id = build_instance_id("incus", spec.job_id, spec.generation)?
+    let instance_name = "acr-$base_id"
+    let inst_dir = std.path.join(d.state_dir, instance_name)
+    ensure_private_dir("incus", d.state_dir, inst_dir)?
+
+    let jit_path = std.path.join(inst_dir, "jit.secret")
+    let nft_path = std.path.join(inst_dir, "egress.nft")
+    write_secret_file_0600("incus", jit_path, spec.jit_config_redacted.expose().to_owned())?
+    let fence_iface = if spec.egress_fence.bridge_iface.is_empty() {
+        d.profile.clone()
+    } else {
+        spec.egress_fence.bridge_iface.clone()
+    }
+    let eff_fence = EgressFence {
+        bridge_iface: fence_iface,
+        deny_rfc1918: spec.egress_fence.deny_rfc1918,
+        deny_tailscale_cgnat: spec.egress_fence.deny_tailscale_cgnat,
+        deny_cloud_metadata: spec.egress_fence.deny_cloud_metadata,
+        allow_endpoints: spec.egress_fence.allow_endpoints.clone(),
+    }
+    write_plain_file("incus", nft_path, render_nftables_egress_fence(eff_fence))?
+
+    let launch_cmd = std.sys.command(d.binary)
+    launch_cmd.args = d.build_launch_args(spec, instance_name)
+    let launch_out = std.sys.Process.run_status(launch_cmd) catch {
+        std.sys.IoError { .. } => {
+            remove_path_idempotent(inst_dir)
+            fail SandboxError {
+                driver: "incus",
+                message: "failed to execute '${d.binary} launch'",
+            }
+        }
+    }
+    if exit_to_i32(launch_out.status) != 0 {
+        remove_path_idempotent(inst_dir)
+        fail SandboxError {
+            driver: "incus",
+            message: "incus launch failed for instance '$instance_name'",
+        }
+    }
+
+    let push_cmd = std.sys.command(d.binary)
+    push_cmd.args = [
+        "file",
+        "push",
+        "--create-dirs",
+        "--mode=0600",
+        jit_path,
+        "${instance_name}/run/secrets/acr_jit",
+    ]
+    let push_out = std.sys.Process.run_status(push_cmd) catch {
+        std.sys.IoError { .. } => {
+            let del_cmd = std.sys.command(d.binary)
+            del_cmd.args = IncusDriver.build_delete_args(instance_name)
+            run_teardown_command_idempotent("incus", del_cmd)?
+            remove_path_idempotent(inst_dir)
+            fail SandboxError {
+                driver: "incus",
+                message: "failed to push 0600 JIT secret into Incus instance",
+            }
+        }
+    }
+    if exit_to_i32(push_out.status) != 0 {
+        let del_cmd = std.sys.command(d.binary)
+        del_cmd.args = IncusDriver.build_delete_args(instance_name)
+        run_teardown_command_idempotent("incus", del_cmd)?
+        remove_path_idempotent(inst_dir)
+        fail SandboxError {
+            driver: "incus",
+            message: "incus file push returned non-zero status",
+        }
+    }
+
+    SandboxHandle {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        driver_id: "incus",
+        instance_id: instance_name,
+        socket_path: d.socket_path.clone(),
+        ephemeral_disk_path: inst_dir,
+    }
+}
+
+pub fn IncusDriver.status(
+    d: IncusDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Process } fails { SandboxError } {
+    validate_job_token("incus", handle.instance_id)?
+    let cmd = std.sys.command(d.binary)
+    cmd.args = ["list", handle.instance_id.clone(), "--format=csv", "-c", "ns"]
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: "incus",
+            message: "failed to query Incus instance status",
+        }
+    }
+    if exit_to_i32(out.status) != 0 {
+        return .Dead
+    }
+    for raw in out.stdout.lines() {
+        let line = raw.trim()
+        if line == "${handle.instance_id},RUNNING" {
+            return .Running
+        }
+        if line == "${handle.instance_id},STARTING" {
+            return .Starting
+        }
+        if line == "${handle.instance_id},STOPPED" {
+            return .Exited { code: 0 }
+        }
+    }
+    .Dead
+}
+
+pub fn IncusDriver.destroy_fenced(
+    d: IncusDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("incus", handle.instance_id)?
+    let cmd = std.sys.command(d.binary)
+    cmd.args = IncusDriver.build_delete_args(handle.instance_id)
+    run_teardown_command_idempotent("incus", cmd)?
+    remove_path_idempotent(handle.ephemeral_disk_path)
+    remove_path_idempotent(std.path.join(d.state_dir, handle.instance_id))
+}
+
+pub fn IncusDriver.sweep_orphans(
+    d: IncusDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let cmd = std.sys.command(d.binary)
+    cmd.args = ["list", "--format=csv", "-c", "n"]
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return SweepReport { checked: 0, destroyed: 0 }
+    }
+    if exit_to_i32(out.status) != 0 {
+        return SweepReport { checked: 0, destroyed: 0 }
+    }
+    let checked: u64 = 0
+    let destroyed: u64 = 0
+    for raw in out.stdout.lines() {
+        let name = raw.trim()
+        if name.starts_with("acr-") {
+            checked += 1
+            if !contains_id(known_active_ids, name) {
+                let synth = SandboxHandle {
+                    job_id: name.clone(),
+                    generation: 0,
+                    driver_id: "incus",
+                    instance_id: name.clone(),
+                    socket_path: d.socket_path.clone(),
+                    ephemeral_disk_path: std.path.join(d.state_dir, name),
+                }
+                d.destroy_fenced(synth)?
+                destroyed += 1
+            }
+        }
+    }
+    SweepReport { checked: checked, destroyed: destroyed }
+}
+
+// ---------------------------------------------------------------------------
+// 5. SystemdNspawnDriver (Zero-Daemon Linux Ephemeral Container + Cgroup v2)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct SystemdNspawnDriver {
+    pub nspawn_binary: str = "systemd-nspawn",
+    pub systemd_run_binary: str = "systemd-run",
+    pub machinectl_binary: str = "machinectl",
+    pub bridge_iface: str = "acrci0",
+    pub machines_dir: str = "/var/lib/machines",
+    pub state_dir: str = "/run/acr/nspawn",
+}
+
+pub fn SystemdNspawnDriver.default_linux() -> SystemdNspawnDriver {
+    SystemdNspawnDriver {
+        nspawn_binary: "systemd-nspawn",
+        systemd_run_binary: "systemd-run",
+        machinectl_binary: "machinectl",
+        bridge_iface: "acrci0",
+        machines_dir: "/var/lib/machines",
+        state_dir: "/run/acr/nspawn",
+    }
+}
+
+pub fn SystemdNspawnDriver.capabilities(_d: SystemdNspawnDriver) -> DriverCapabilities {
+    capabilities_for(.SystemdNspawn)
+}
+
+pub fn SystemdNspawnDriver.build_launch_args(
+    d: SystemdNspawnDriver,
+    spec: SandboxSpec,
+    machine_name: str,
+    rootfs_dir: str,
+    jit_file_path: str,
+) -> Vec<str> {
+    let mem_mb = mem_mb_for(spec.resources.mem_mb)
+    let cpu_pct = cpu_quota_percent_for(spec.resources.cpu_milli)
+    let bridge = if !spec.egress_fence.bridge_iface.is_empty() {
+        spec.egress_fence.bridge_iface.clone()
+    } else {
+        d.bridge_iface.clone()
+    }
+
+    let args: Vec<str> = [
+        "--scope",
+        "--unit=acr-${machine_name}.scope",
+        "-p",
+        "MemoryMax=${mem_mb}M",
+        "-p",
+        "MemorySwapMax=0",
+        "-p",
+        "CPUQuota=${cpu_pct}%",
+        "-p",
+        "TasksMax=512",
+        "--",
+        d.nspawn_binary.clone(),
+        "--quiet",
+        "--ephemeral",
+        "--machine=$machine_name",
+        "--directory=$rootfs_dir",
+        "--private-network",
+        "--network-veth",
+    ]
+    if !bridge.is_empty() {
+        args.push("--network-bridge=$bridge")
+    }
+    args.push("--drop-capability=all")
+    args.push("--no-new-privileges=yes")
+    args.push("--bind-ro=${jit_file_path}:/run/secrets/acr_jit")
+    args.push("--setenv=ACR_JOB_ID=${spec.job_id}")
+    args.push("--setenv=ACR_GENERATION=${spec.generation}")
+    args.push("--setenv=ACR_JIT_FILE=/run/secrets/acr_jit")
+    args.push("--setenv=ACR_CACHE_URL=${spec.cache_url}")
+    args
+}
+
+pub fn SystemdNspawnDriver.build_launch_command(
+    d: SystemdNspawnDriver,
+    spec: SandboxSpec,
+    machine_name: str,
+    rootfs_dir: str,
+    jit_file_path: str,
+) -> std.sys.Command {
+    let cmd = std.sys.command(d.systemd_run_binary)
+    cmd.args = d.build_launch_args(spec, machine_name, rootfs_dir, jit_file_path)
+    cmd
+}
+
+pub fn SystemdNspawnDriver.prepare_image(
+    d: SystemdNspawnDriver,
+    image_ref: str,
+) -> str fails { SandboxError } {
+    if image_ref.is_empty() {
+        fail SandboxError {
+            driver: "systemd_nspawn",
+            message: "empty machine rootfs reference",
+        }
+    }
+    if image_ref.starts_with("/") {
+        return image_ref.clone()
+    }
+    let slug = sanitize_image_slug(image_ref)
+    std.path.join(d.machines_dir, slug)
+}
+
+pub fn SystemdNspawnDriver.create_and_start(
+    d: SystemdNspawnDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+    let base_id = build_instance_id("systemd_nspawn", spec.job_id, spec.generation)?
+    let machine_name = "acr-$base_id"
+    let rootfs_dir = d.prepare_image(spec.image_ref)?
+    let inst_dir = std.path.join(d.state_dir, machine_name)
+    ensure_private_dir("systemd_nspawn", d.state_dir, inst_dir)?
+
+    let jit_path = std.path.join(inst_dir, "jit.secret")
+    let nft_path = std.path.join(inst_dir, "egress.nft")
+    let pid_path = std.path.join(inst_dir, "nspawn.pid")
+    write_secret_file_0600("systemd_nspawn", jit_path, spec.jit_config_redacted.expose().to_owned())?
+    write_plain_file("systemd_nspawn", nft_path, render_nftables_egress_fence(spec.egress_fence))?
+
+    let cmd = d.build_launch_command(spec, machine_name, rootfs_dir, jit_path)
+    let launch_res = try spawn_detached_daemon("systemd_nspawn", cmd, pid_path)
+    if launch_res is .Err(err) {
+        remove_path_idempotent(inst_dir)
+        fail err
+    }
+
+    SandboxHandle {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        driver_id: "systemd_nspawn",
+        instance_id: machine_name,
+        socket_path: "",
+        ephemeral_disk_path: inst_dir,
+    }
+}
+
+pub fn SystemdNspawnDriver.status(
+    d: SystemdNspawnDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("systemd_nspawn", handle.instance_id)?
+    let inst_dir = std.path.join(d.state_dir, handle.instance_id)
+    let pid_path = std.path.join(inst_dir, "nspawn.pid")
+    let exit_path = std.path.join(inst_dir, "nspawn.exit")
+    status_from_pid_or_exit_files(inst_dir, pid_path, exit_path)
+}
+
+pub fn SystemdNspawnDriver.destroy_fenced(
+    d: SystemdNspawnDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("systemd_nspawn", handle.instance_id)?
+    let inst_dir = std.path.join(d.state_dir, handle.instance_id)
+    let pid_path = std.path.join(inst_dir, "nspawn.pid")
+    let term_cmd = std.sys.command(d.machinectl_binary)
+    term_cmd.args = ["terminate", handle.instance_id.clone()]
+    run_teardown_command_idempotent("systemd_nspawn", term_cmd)?
+    kill_pid_file_idempotent(pid_path)
+    remove_path_idempotent(handle.ephemeral_disk_path)
+    remove_path_idempotent(inst_dir)
+}
+
+pub fn SystemdNspawnDriver.sweep_orphans(
+    d: SystemdNspawnDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let dir_exists = std.sys.Fs.exists(d.state_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !dir_exists {
+        return SweepReport { checked: 0, destroyed: 0 }
+    }
+    let entries = std.sys.Fs.list(d.state_dir) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: "systemd_nspawn",
+            message: "failed to list nspawn state_dir ${d.state_dir}",
+        }
+    }
+    let checked: u64 = 0
+    let destroyed: u64 = 0
+    for entry in entries {
+        checked += 1
+        if !contains_id(known_active_ids, entry.name) {
+            let inst_dir = std.path.join(d.state_dir, entry.name)
+            let synth = SandboxHandle {
+                job_id: entry.name.clone(),
+                generation: 0,
+                driver_id: "systemd_nspawn",
+                instance_id: entry.name.clone(),
+                socket_path: "",
+                ephemeral_disk_path: inst_dir,
+            }
+            d.destroy_fenced(synth)?
+            destroyed += 1
+        }
+    }
+    SweepReport { checked: checked, destroyed: destroyed }
+}
+
+// ---------------------------------------------------------------------------
+// 6. OpenShellDriver (Policy-Mediated Zero-Direct-NIC Sandbox)
+// ---------------------------------------------------------------------------
+
+/// Renders a declarative OpenShell sandbox policy YAML enforcing zero direct guest NIC
+/// and fail-closed egress mediation.
+pub fn render_openshell_policy_yaml(spec: SandboxSpec) -> str {
+    let out = "apiVersion: openshell.io/v1alpha1\n"
+    out.push("kind: SandboxPolicy\n")
+    out.push("metadata:\n")
+    out.push("  name: acr-${spec.job_id}-g${spec.generation}\n")
+    out.push("spec:\n")
+    out.push("  network:\n")
+    out.push("    directNic: false\n")
+    out.push("    defaultAction: deny\n")
+    out.push("    denyRfc1918: ${spec.egress_fence.deny_rfc1918}\n")
+    out.push("    denyTailscaleCgnat: ${spec.egress_fence.deny_tailscale_cgnat}\n")
+    out.push("    denyCloudMetadata: ${spec.egress_fence.deny_cloud_metadata}\n")
+    out.push("    allowEndpoints:\n")
+    if !spec.cache_url.is_empty() {
+        out.push("      - \"${spec.cache_url}\"\n")
+    }
+    for ep in spec.egress_fence.allow_endpoints {
+        out.push("      - \"$ep\"\n")
+    }
+    out.push("  filesystem:\n")
+    out.push("    readOnlyRootfs: true\n")
+    out.push("    secretMounts:\n")
+    out.push("      - path: /run/secrets/acr_jit\n")
+    out.push("        mode: \"0400\"\n")
+    out
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenShellDriver {
+    pub binary: str = "openshell",
+    pub policy_dir: str = "/run/acr/openshell",
+    pub base_policy_path: str = "",
+}
+
+pub fn OpenShellDriver.new(policy_dir: str) -> OpenShellDriver {
+    OpenShellDriver {
+        binary: "openshell",
+        policy_dir: policy_dir.clone(),
+        base_policy_path: "",
+    }
+}
+
+pub fn OpenShellDriver.capabilities(_d: OpenShellDriver) -> DriverCapabilities {
+    capabilities_for(.OpenShell)
+}
+
+pub fn OpenShellDriver.build_create_args(
+    _d: OpenShellDriver,
+    spec: SandboxSpec,
+    sandbox_name: str,
+    policy_yaml_path: str,
+    jit_file_path: str,
+) -> Vec<str> {
+    let cpus = format_cpu_units(spec.resources.cpu_milli)
+    let mem_mb = mem_mb_for(spec.resources.mem_mb)
+    [
+        "sandbox",
+        "create",
+        "--name",
+        sandbox_name.clone(),
+        "--no-keep",
+        "--detach",
+        "--cpu",
+        cpus,
+        "--memory",
+        "${mem_mb}M",
+        "--policy",
+        policy_yaml_path.clone(),
+        "--secret-file",
+        "${jit_file_path}:/run/secrets/acr_jit",
+        "--env",
+        "ACR_JOB_ID=${spec.job_id}",
+        "--env",
+        "ACR_GENERATION=${spec.generation}",
+        "--env",
+        "ACR_JIT_FILE=/run/secrets/acr_jit",
+        "--env",
+        "ACR_CACHE_URL=${spec.cache_url}",
+        spec.image_ref.clone(),
+    ]
+}
+
+pub fn OpenShellDriver.build_delete_args(sandbox_name: str) -> Vec<str> {
+    ["sandbox", "delete", "--force", sandbox_name.clone()]
+}
+
+pub fn OpenShellDriver.prepare_image(
+    _d: OpenShellDriver,
+    image_ref: str,
+) -> str fails { SandboxError } {
+    if image_ref.is_empty() {
+        fail SandboxError {
+            driver: "openshell",
+            message: "empty OpenShell image reference",
+        }
+    }
+    image_ref.clone()
+}
+
+pub fn OpenShellDriver.create_and_start(
+    d: OpenShellDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+    let base_id = build_instance_id("openshell", spec.job_id, spec.generation)?
+    let sandbox_name = "acr-$base_id"
+    let inst_dir = std.path.join(d.policy_dir, sandbox_name)
+    ensure_private_dir("openshell", d.policy_dir, inst_dir)?
+
+    let jit_path = std.path.join(inst_dir, "jit.secret")
+    write_secret_file_0600("openshell", jit_path, spec.jit_config_redacted.expose().to_owned())?
+
+    let policy_path = if !d.base_policy_path.is_empty() {
+        d.base_policy_path.clone()
+    } else {
+        let generated = std.path.join(inst_dir, "policy.yaml")
+        write_plain_file("openshell", generated, render_openshell_policy_yaml(spec))?
+        generated
+    }
+
+    let cmd = std.sys.command(d.binary)
+    cmd.args = d.build_create_args(spec, sandbox_name, policy_path, jit_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            remove_path_idempotent(inst_dir)
+            fail SandboxError {
+                driver: "openshell",
+                message: "failed to execute '${d.binary} sandbox create'",
+            }
+        }
+    }
+    if exit_to_i32(out.status) != 0 {
+        remove_path_idempotent(inst_dir)
+        fail SandboxError {
+            driver: "openshell",
+            message: "openshell sandbox create returned non-zero status",
+        }
+    }
+
+    SandboxHandle {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        driver_id: "openshell",
+        instance_id: sandbox_name,
+        socket_path: policy_path,
+        ephemeral_disk_path: inst_dir,
+    }
+}
+
+pub fn OpenShellDriver.status(
+    d: OpenShellDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Process } fails { SandboxError } {
+    validate_job_token("openshell", handle.instance_id)?
+    let cmd = std.sys.command(d.binary)
+    cmd.args = ["sandbox", "inspect", "--format", "status", handle.instance_id.clone()]
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: "openshell",
+            message: "failed to query OpenShell sandbox status",
+        }
+    }
+    if exit_to_i32(out.status) != 0 {
+        return .Dead
+    }
+    match out.stdout.trim() {
+        "running" => .Running
+        "starting" | "creating" => .Starting
+        "exited" | "stopped" => .Exited { code: 0 }
+        _ => .Dead
+    }
+}
+
+pub fn OpenShellDriver.destroy_fenced(
+    d: OpenShellDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("openshell", handle.instance_id)?
+    let cmd = std.sys.command(d.binary)
+    cmd.args = OpenShellDriver.build_delete_args(handle.instance_id)
+    run_teardown_command_idempotent("openshell", cmd)?
+    remove_path_idempotent(handle.ephemeral_disk_path)
+    remove_path_idempotent(std.path.join(d.policy_dir, handle.instance_id))
+}
+
+pub fn OpenShellDriver.sweep_orphans(
+    d: OpenShellDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let dir_exists = std.sys.Fs.exists(d.policy_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !dir_exists {
+        return SweepReport { checked: 0, destroyed: 0 }
+    }
+    let entries = std.sys.Fs.list(d.policy_dir) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: "openshell",
+            message: "failed to list OpenShell policy_dir ${d.policy_dir}",
+        }
+    }
+    let checked: u64 = 0
+    let destroyed: u64 = 0
+    for entry in entries {
+        checked += 1
+        if !contains_id(known_active_ids, entry.name) {
+            let inst_dir = std.path.join(d.policy_dir, entry.name)
+            let synth = SandboxHandle {
+                job_id: entry.name.clone(),
+                generation: 0,
+                driver_id: "openshell",
+                instance_id: entry.name.clone(),
+                socket_path: std.path.join(inst_dir, "policy.yaml"),
+                ephemeral_disk_path: inst_dir,
+            }
+            d.destroy_fenced(synth)?
+            destroyed += 1
+        }
+    }
+    SweepReport { checked: checked, destroyed: destroyed }
+}
+
+// ---------------------------------------------------------------------------
+// 7. PluginDriver (Out-of-Tree JSON-RPC 2.0 Compute Driver Escape Hatch)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct PluginRpcRequest {
+    pub jsonrpc: str,
+    pub id: u64,
+    pub method: str,
+    @std.Json(raw: true)
+    pub params: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginPrepareParams {
+    pub image_ref: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginCreateParams {
+    pub job_id: str,
+    pub generation: u64,
+    pub guest_os: acr_core.OsFamily,
+    pub resources: acr_core.Resources,
+    pub image_ref: str,
+    pub strict_vm_isolation: bool,
+    pub egress_fence: EgressFence,
+    pub jit_config: str,
+    pub cache_url: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginHandleParams {
+    pub handle: SandboxHandle,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSweepParams {
+    pub known_active_ids: Vec<str>,
+}
+
+pub fn encode_plugin_capabilities_rpc(id: u64) -> str {
+    std.json.encode(PluginRpcRequest {
+        jsonrpc: "2.0",
+        id: id,
+        method: "capabilities",
+        params: "{}",
+    })
+}
+
+pub fn encode_plugin_prepare_image_rpc(id: u64, image_ref: str) -> str {
+    std.json.encode(PluginRpcRequest {
+        jsonrpc: "2.0",
+        id: id,
+        method: "prepare_image",
+        params: std.json.encode(PluginPrepareParams { image_ref: image_ref.clone() }),
+    })
+}
+
+pub fn encode_plugin_create_and_start_rpc(id: u64, spec: SandboxSpec) -> str {
+    let params = PluginCreateParams {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        guest_os: spec.guest_os,
+        resources: spec.resources,
+        image_ref: spec.image_ref.clone(),
+        strict_vm_isolation: spec.strict_vm_isolation,
+        egress_fence: spec.egress_fence.clone(),
+        jit_config: spec.jit_config_redacted.expose().to_owned(),
+        cache_url: spec.cache_url.clone(),
+    }
+    std.json.encode(PluginRpcRequest {
+        jsonrpc: "2.0",
+        id: id,
+        method: "create_and_start",
+        params: std.json.encode(params),
+    })
+}
+
+pub fn encode_plugin_status_rpc(id: u64, handle: SandboxHandle) -> str {
+    std.json.encode(PluginRpcRequest {
+        jsonrpc: "2.0",
+        id: id,
+        method: "status",
+        params: std.json.encode(PluginHandleParams { handle: handle.clone() }),
+    })
+}
+
+pub fn encode_plugin_destroy_fenced_rpc(id: u64, handle: SandboxHandle) -> str {
+    std.json.encode(PluginRpcRequest {
+        jsonrpc: "2.0",
+        id: id,
+        method: "destroy_fenced",
+        params: std.json.encode(PluginHandleParams { handle: handle.clone() }),
+    })
+}
+
+pub fn encode_plugin_sweep_orphans_rpc(id: u64, known_active_ids: [str]) -> str {
+    std.json.encode(PluginRpcRequest {
+        jsonrpc: "2.0",
+        id: id,
+        method: "sweep_orphans",
+        params: std.json.encode(PluginSweepParams { known_active_ids: known_active_ids.to_vec() }),
+    })
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDriver {
+    pub plugin_id: str = "plugin",
+    pub plugin_binary: str,
+    pub socket_path: str = "",
+    pub cached_capabilities: DriverCapabilities,
+}
+
+pub fn PluginDriver.new(plugin_binary: str, socket_path: str) -> PluginDriver {
+    PluginDriver {
+        plugin_id: "plugin",
+        plugin_binary: plugin_binary.clone(),
+        socket_path: socket_path.clone(),
+        cached_capabilities: capabilities_for(.Plugin),
+    }
+}
+
+pub fn PluginDriver.capabilities(d: PluginDriver) -> DriverCapabilities {
+    d.cached_capabilities.clone()
+}
+
+priv fn plugin_result_cursor(driver_id: str, raw_bytes: [u8]) -> std.json.Cursor from raw_bytes fails { SandboxError } {
+    let cur = std.json.Cursor.new(raw_bytes)
+    let err_opt = cur.opt_field("error") catch {
+        std.json.Bad { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "malformed JSON-RPC response from plugin",
+        }
+    }
+    if err_opt is .Some(err_cur) {
+        let kind = err_cur.kind() catch {
+            std.json.Bad { .. } => fail SandboxError {
+                driver: driver_id.clone(),
+                message: "malformed JSON-RPC error object from plugin",
+            }
+        }
+        if kind != .Null {
+            let msg = err_cur.str_or("message", "plugin RPC returned error") catch {
+                std.json.Bad { .. } => "plugin RPC returned error"
+            }
+            fail SandboxError {
+                driver: driver_id.clone(),
+                message: msg,
+            }
+        }
+    }
+    cur.field("result") catch {
+        std.json.Bad { .. } => fail SandboxError {
+            driver: driver_id.clone(),
+            message: "JSON-RPC response missing 'result' field",
+        }
+    }
+}
+
+pub fn PluginDriver.invoke_rpc(
+    d: PluginDriver,
+    request_json: str,
+) -> str needs { std.sys.Process } fails { SandboxError } {
+    let cmd = std.sys.command(d.plugin_binary)
+    if !d.socket_path.is_empty() {
+        cmd.args.push("--socket")
+        cmd.args.push(d.socket_path.clone())
+    }
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "failed to spawn plugin binary '${d.plugin_binary}'",
+        }
+    }
+    let payload = "${request_json}\n"
+    let write_res = try child.write_all(std.bytes.of_str(payload).view_of())
+    child.close_stdin()
+    let out = child.close() catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "I/O failure waiting for plugin binary '${d.plugin_binary}'",
+        }
+    }
+    if write_res.is_err() || exit_to_i32(out.status) != 0 {
+        fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "plugin binary '${d.plugin_binary}' exited with error",
+        }
+    }
+    out.stdout.trim().clone()
+}
+
+pub fn PluginDriver.query_capabilities(
+    d: PluginDriver,
+) -> DriverCapabilities needs { std.sys.Process } fails { SandboxError } {
+    let resp = d.invoke_rpc(encode_plugin_capabilities_rpc(1))?
+    let bytes = std.bytes.of_str(resp)
+    let res_cur = plugin_result_cursor(d.plugin_id, bytes.view_of())?
+    res_cur.decode<DriverCapabilities>() catch {
+        std.json.Bad { .. } => fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "failed to decode DriverCapabilities from plugin RPC",
+        }
+    }
+}
+
+pub fn PluginDriver.prepare_image(
+    d: PluginDriver,
+    image_ref: str,
+) -> str needs { std.sys.Process } fails { SandboxError } {
+    if image_ref.is_empty() {
+        fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "empty image_ref for plugin prepare_image",
+        }
+    }
+    let resp = d.invoke_rpc(encode_plugin_prepare_image_rpc(2, image_ref))?
+    let bytes = std.bytes.of_str(resp)
+    let res_cur = plugin_result_cursor(d.plugin_id, bytes.view_of())?
+    res_cur.as_str() catch {
+        std.json.Bad { .. } => fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "failed to decode image string from plugin prepare_image RPC",
+        }
+    }
+}
+
+pub fn PluginDriver.create_and_start(
+    d: PluginDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Process } fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+    let _ = build_instance_id(d.plugin_id, spec.job_id, spec.generation)?
+    let resp = d.invoke_rpc(encode_plugin_create_and_start_rpc(3, spec))?
+    let bytes = std.bytes.of_str(resp)
+    let res_cur = plugin_result_cursor(d.plugin_id, bytes.view_of())?
+    res_cur.decode<SandboxHandle>() catch {
+        std.json.Bad { .. } => fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "failed to decode SandboxHandle from plugin create_and_start RPC",
+        }
+    }
+}
+
+pub fn PluginDriver.status(
+    d: PluginDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Process } fails { SandboxError } {
+    let resp = d.invoke_rpc(encode_plugin_status_rpc(4, handle))?
+    let bytes = std.bytes.of_str(resp)
+    let res_cur = plugin_result_cursor(d.plugin_id, bytes.view_of())?
+    res_cur.decode<SandboxState>() catch {
+        std.json.Bad { .. } => fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "failed to decode SandboxState from plugin status RPC",
+        }
+    }
+}
+
+pub fn PluginDriver.destroy_fenced(
+    d: PluginDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Process } fails { SandboxError } {
+    let resp = d.invoke_rpc(encode_plugin_destroy_fenced_rpc(5, handle))?
+    let bytes = std.bytes.of_str(resp)
+    let _ = plugin_result_cursor(d.plugin_id, bytes.view_of())?
+}
+
+pub fn PluginDriver.sweep_orphans(
+    d: PluginDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Process } fails { SandboxError } {
+    let resp = d.invoke_rpc(encode_plugin_sweep_orphans_rpc(6, known_active_ids))?
+    let bytes = std.bytes.of_str(resp)
+    let res_cur = plugin_result_cursor(d.plugin_id, bytes.view_of())?
+    res_cur.decode<SweepReport>() catch {
+        std.json.Bad { .. } => fail SandboxError {
+            driver: d.plugin_id.clone(),
+            message: "failed to decode SweepReport from plugin sweep_orphans RPC",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. ExecSandboxDriver (Real Local Subprocess Driver for Solo Dev & E2E Tests)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ExecSandboxDriver {
+    pub work_root: str,
+    pub runner_command: str = "sh",
+    pub runner_args: Vec<str> = [],
+    pub allow_strict_vm_for_testing: bool = false,
+}
+
+pub fn ExecSandboxDriver.new(work_root: str) -> ExecSandboxDriver {
+    ExecSandboxDriver {
+        work_root: work_root.clone(),
+        runner_command: "sh",
+        runner_args: [],
+        allow_strict_vm_for_testing: false,
+    }
+}
+
+pub fn ExecSandboxDriver.custom(work_root: str, runner_command: str) -> ExecSandboxDriver {
+    ExecSandboxDriver {
+        work_root: work_root.clone(),
+        runner_command: runner_command.clone(),
+        runner_args: [],
+        allow_strict_vm_for_testing: false,
+    }
+}
+
+pub fn ExecSandboxDriver.capabilities(d: ExecSandboxDriver) -> DriverCapabilities {
+    DriverCapabilities {
+        kind: .Plugin,
+        id: "exec",
+        isolation_tier: .Process,
+        untrusted_fork_safe: d.allow_strict_vm_for_testing,
+        supports_dind: false,
+        supports_snapshots: false,
+        supports_vsock: false,
+        max_darwin_vms: acr_core.APPLE_MAX_DARWIN_VMS,
+        summary: "Local isolated subprocess sandbox (ephemeral 0700 work dir + 0600 JIT secret file; solo dev & E2E tests)",
+    }
+}
+
+priv fn has_shell_metachar(s: str) -> bool {
+    s.contains(" ")
+        || s.contains("\t")
+        || s.contains("\n")
+        || s.contains("$")
+        || s.contains(";")
+        || s.contains("&")
+        || s.contains("|")
+        || s.contains(">")
+        || s.contains("<")
+}
+
+pub fn ExecSandboxDriver.build_command(
+    d: ExecSandboxDriver,
+    spec: SandboxSpec,
+    work_dir: str,
+    jit_file_path: str,
+) -> std.sys.Command {
+    let cmd = if !d.runner_args.is_empty() {
+        let c = std.sys.command(d.runner_command)
+        c.args = d.runner_args.clone()
+        c
+    } else if d.runner_command == "sh" {
+        let c = std.sys.command("sh")
+        c.args.push("-c")
+        if spec.image_ref.starts_with("sh:") {
+            c.args.push(spec.image_ref[3..spec.image_ref.len()].clone())
+        } else {
+            c.args.push(":")
+        }
+        c
+    } else if has_shell_metachar(d.runner_command) {
+        let c = std.sys.command("sh")
+        c.args.push("-c")
+        c.args.push(d.runner_command.clone())
+        c
+    } else {
+        std.sys.command(d.runner_command)
+    }
+
+    let strict_str = if spec.strict_vm_isolation { "true" } else { "false" }
+    cmd.cwd = work_dir.clone()
+    cmd.env = .Some([
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME=$work_dir",
+        "TMPDIR=$work_dir",
+        "LANG=C.UTF-8",
+        "ACR_JOB_ID=${spec.job_id}",
+        "ACR_GENERATION=${spec.generation}",
+        "ACR_JIT_FILE=$jit_file_path",
+        "ACR_CACHE_URL=${spec.cache_url}",
+        "ACR_STRICT_VM=$strict_str",
+    ])
+    cmd
+}
+
+pub fn ExecSandboxDriver.prepare_image(
+    _d: ExecSandboxDriver,
+    image_ref: str,
+) -> str fails { SandboxError } {
+    if image_ref.contains("\0") {
+        fail SandboxError {
+            driver: "exec",
+            message: "refused image_ref containing NUL byte",
+        }
+    }
+    if image_ref.is_empty() {
+        return "local-exec"
+    }
+    image_ref.clone()
+}
+
+pub fn ExecSandboxDriver.create_and_start(
+    d: ExecSandboxDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_driver_for_spec(d.capabilities(), spec)?
+    if d.work_root.is_empty() {
+        fail SandboxError {
+            driver: "exec",
+            message: "ExecSandboxDriver.work_root must be non-empty",
+        }
+    }
+    let instance_id = build_instance_id("exec", spec.job_id, spec.generation)?
+    let work_dir = std.path.join(d.work_root, instance_id)
+    ensure_private_dir("exec", d.work_root, work_dir)?
+
+    let jit_path = std.path.join(work_dir, ".acr_jit_config")
+    let exit_path = std.path.join(work_dir, ".acr_exit_code")
+    write_secret_file_0600("exec", jit_path, spec.jit_config_redacted.expose().to_owned())?
+
+    let cmd = d.build_command(spec, work_dir, jit_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            remove_path_idempotent(work_dir)
+            fail SandboxError {
+                driver: "exec",
+                message: "failed to launch runner command '${d.runner_command}'",
+            }
+        }
+    }
+    let code = exit_to_i32(out.status)
+    write_secret_file_0600("exec", exit_path, "$code")?
+
+    SandboxHandle {
+        job_id: spec.job_id.clone(),
+        generation: spec.generation,
+        driver_id: "exec",
+        instance_id: instance_id,
+        socket_path: "",
+        ephemeral_disk_path: work_dir,
+    }
+}
+
+pub fn ExecSandboxDriver.status(
+    d: ExecSandboxDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("exec", handle.instance_id)?
+    let work_dir = std.path.join(d.work_root, handle.instance_id)
+    let pid_path = std.path.join(work_dir, ".acr_pid")
+    let exit_path = std.path.join(work_dir, ".acr_exit_code")
+    status_from_pid_or_exit_files(work_dir, pid_path, exit_path)
+}
+
+pub fn ExecSandboxDriver.destroy_fenced(
+    d: ExecSandboxDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    validate_job_token("exec", handle.instance_id)?
+    let work_dir = std.path.join(d.work_root, handle.instance_id)
+    let pid_path = std.path.join(work_dir, ".acr_pid")
+    kill_pid_file_idempotent(pid_path)
+    remove_path_idempotent(work_dir)
+}
+
+pub fn ExecSandboxDriver.sweep_orphans(
+    d: ExecSandboxDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    let exists = std.sys.Fs.exists(d.work_root) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return SweepReport { checked: 0, destroyed: 0 }
+    }
+    let entries = std.sys.Fs.list(d.work_root) catch {
+        std.sys.IoError { .. } => fail SandboxError {
+            driver: "exec",
+            message: "failed to list ExecSandboxDriver work_root ${d.work_root}",
+        }
+    }
+    let checked: u64 = 0
+    let destroyed: u64 = 0
+    for entry in entries {
+        checked += 1
+        if !contains_id(known_active_ids, entry.name) {
+            let work_dir = std.path.join(d.work_root, entry.name)
+            let synth = SandboxHandle {
+                job_id: entry.name.clone(),
+                generation: 0,
+                driver_id: "exec",
+                instance_id: entry.name.clone(),
+                socket_path: "",
+                ephemeral_disk_path: work_dir,
+            }
+            d.destroy_fenced(synth)?
+            destroyed += 1
+        }
+    }
+    SweepReport { checked: checked, destroyed: destroyed }
+}
+
+// ---------------------------------------------------------------------------
+// UnifiedDriver (Polymorphic Runtime Dispatch Across All Concrete Drivers)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum UnifiedDriver {
+    Firecracker { driver: FirecrackerDriver },
+    DarwinVz { driver: DarwinVzDriver },
+    Oci { driver: OciDriver },
+    Incus { driver: IncusDriver },
+    SystemdNspawn { driver: SystemdNspawnDriver },
+    OpenShell { driver: OpenShellDriver },
+    Plugin { driver: PluginDriver },
+    Exec { driver: ExecSandboxDriver },
+}
+
+pub fn UnifiedDriver.capabilities(u: UnifiedDriver) -> DriverCapabilities {
+    match u {
+        .Firecracker { driver } => driver.capabilities()
+        .DarwinVz { driver } => driver.capabilities()
+        .Oci { driver } => driver.capabilities()
+        .Incus { driver } => driver.capabilities()
+        .SystemdNspawn { driver } => driver.capabilities()
+        .OpenShell { driver } => driver.capabilities()
+        .Plugin { driver } => driver.capabilities()
+        .Exec { driver } => driver.capabilities()
+    }
+}
+
+pub fn UnifiedDriver.prepare_image(
+    u: UnifiedDriver,
+    image_ref: str,
+) -> str needs { std.sys.Process } fails { SandboxError } {
+    match u {
+        .Firecracker { driver } => driver.prepare_image(image_ref)?
+        .DarwinVz { driver } => driver.prepare_image(image_ref)?
+        .Oci { driver } => driver.prepare_image(image_ref)?
+        .Incus { driver } => driver.prepare_image(image_ref)?
+        .SystemdNspawn { driver } => driver.prepare_image(image_ref)?
+        .OpenShell { driver } => driver.prepare_image(image_ref)?
+        .Plugin { driver } => driver.prepare_image(image_ref)?
+        .Exec { driver } => driver.prepare_image(image_ref)?
+    }
+}
+
+pub fn UnifiedDriver.create_and_start(
+    u: UnifiedDriver,
+    spec: SandboxSpec,
+) -> SandboxHandle needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    match u {
+        .Firecracker { driver } => driver.create_and_start(spec)?
+        .DarwinVz { driver } => driver.create_and_start(spec)?
+        .Oci { driver } => driver.create_and_start(spec)?
+        .Incus { driver } => driver.create_and_start(spec)?
+        .SystemdNspawn { driver } => driver.create_and_start(spec)?
+        .OpenShell { driver } => driver.create_and_start(spec)?
+        .Plugin { driver } => driver.create_and_start(spec)?
+        .Exec { driver } => driver.create_and_start(spec)?
+    }
+}
+
+pub fn UnifiedDriver.status(
+    u: UnifiedDriver,
+    handle: SandboxHandle,
+) -> SandboxState needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    match u {
+        .Firecracker { driver } => driver.status(handle)?
+        .DarwinVz { driver } => driver.status(handle)?
+        .Oci { driver } => driver.status(handle)?
+        .Incus { driver } => driver.status(handle)?
+        .SystemdNspawn { driver } => driver.status(handle)?
+        .OpenShell { driver } => driver.status(handle)?
+        .Plugin { driver } => driver.status(handle)?
+        .Exec { driver } => driver.status(handle)?
+    }
+}
+
+pub fn UnifiedDriver.destroy_fenced(
+    u: UnifiedDriver,
+    handle: SandboxHandle,
+) needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    match u {
+        .Firecracker { driver } => driver.destroy_fenced(handle)?
+        .DarwinVz { driver } => driver.destroy_fenced(handle)?
+        .Oci { driver } => driver.destroy_fenced(handle)?
+        .Incus { driver } => driver.destroy_fenced(handle)?
+        .SystemdNspawn { driver } => driver.destroy_fenced(handle)?
+        .OpenShell { driver } => driver.destroy_fenced(handle)?
+        .Plugin { driver } => driver.destroy_fenced(handle)?
+        .Exec { driver } => driver.destroy_fenced(handle)?
+    }
+}
+
+pub fn UnifiedDriver.sweep_orphans(
+    u: UnifiedDriver,
+    known_active_ids: [str],
+) -> SweepReport needs { std.sys.Fs, std.sys.Process } fails { SandboxError } {
+    match u {
+        .Firecracker { driver } => driver.sweep_orphans(known_active_ids)?
+        .DarwinVz { driver } => driver.sweep_orphans(known_active_ids)?
+        .Oci { driver } => driver.sweep_orphans(known_active_ids)?
+        .Incus { driver } => driver.sweep_orphans(known_active_ids)?
+        .SystemdNspawn { driver } => driver.sweep_orphans(known_active_ids)?
+        .OpenShell { driver } => driver.sweep_orphans(known_active_ids)?
+        .Plugin { driver } => driver.sweep_orphans(known_active_ids)?
+        .Exec { driver } => driver.sweep_orphans(known_active_ids)?
+    }
+}

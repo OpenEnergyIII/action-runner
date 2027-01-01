@@ -1,0 +1,15 @@
+/// Shrinking property-based fuzzing suite and seed corpus replay matching `tests/fuzz/targets.json`.
+Package {
+    name: "acr_fuzz"
+    src: "."
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "acr_config", caps: [.Env, .Fs] }
+        Dep { name: "acr_crypto", caps: [.Random] }
+        Dep { name: "acr_forge", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

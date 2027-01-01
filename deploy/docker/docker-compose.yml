@@ -1,0 +1,23 @@
+# 1-command Solo or Hub deployment via Docker / Podman Compose
+services:
+  acr-hub:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: ghcr.io/your-org/action-runner:latest
+    container_name: acr-hub
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "8443:8443"
+    environment:
+      ACR_GITHUB_TOKEN: "${ACR_GITHUB_TOKEN:?set ACR_GITHUB_TOKEN}"
+    volumes:
+      - ../../config/acr-hub.example.toml:/etc/acr/acr.toml:ro
+      - acr_hub_data:/var/lib/acr
+    command: ["hub", "--config", "/etc/acr/acr.toml"]
+
+volumes:
+  acr_hub_data:

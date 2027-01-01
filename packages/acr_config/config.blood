@@ -1,0 +1,275 @@
+namespace acr_config
+
+@derive(Eq, Show, Copy)
+pub enum NodeMode {
+    Solo,
+    Hub,
+    Spoke,
+}
+
+@derive(Eq, Show, Copy)
+pub enum NetworkPreset {
+    Solo,
+    Lan,
+    Tailscale,
+    CloudflareOne,
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+@derive(Eq, Show, Copy)
+pub struct FencingConfig {
+    pub heartbeat_interval_secs: u64,
+    pub hub_disconnect_timeout_secs: u64,
+    pub spoke_self_fence_timeout_secs: u64,
+    pub hub_force_reclaim_timeout_secs: u64,
+    pub auto_force_reclaim_dead_spokes: bool,
+}
+
+@derive(Eq, Show)
+pub struct SandboxConfig {
+    pub driver: str,
+    pub vmm_binary: str,
+    pub oci_binary: str,
+    pub oci_runtime: str,
+    pub incus_socket: str,
+    pub plugin_socket: str,
+    pub deny_rfc1918_egress: bool,
+    pub egress_allow_endpoints: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct ForgeConfig {
+    pub id: str,
+    pub forge_type: str,
+    pub url: str,
+    pub scale_set_name: str,
+    pub credentials_secret_ref: str,
+}
+
+@derive(Eq, Show)
+pub struct AcrConfig {
+    pub mode: NodeMode,
+    pub cluster_id: str,
+    pub node_id: str,
+    pub network_preset: NetworkPreset,
+    pub hub_listen: str,
+    pub hub_url: str,
+    pub admin_socket: str,
+    pub db_path: str,
+    pub fencing: FencingConfig,
+    pub sandbox: SandboxConfig,
+    pub forges: Vec<ForgeConfig>,
+}
+
+pub fn AcrConfig.default_solo() -> AcrConfig {
+    AcrConfig {
+        mode: .Solo,
+        cluster_id: "home-ci-solo",
+        node_id: "solo-01",
+        network_preset: .Solo,
+        hub_listen: "127.0.0.1:8443",
+        hub_url: "https://127.0.0.1:8443",
+        admin_socket: "/tmp/acr-hub.sock",
+        db_path: "/tmp/acr-state.db",
+        fencing: FencingConfig {
+            heartbeat_interval_secs: 5,
+            hub_disconnect_timeout_secs: 15,
+            spoke_self_fence_timeout_secs: 30,
+            hub_force_reclaim_timeout_secs: 45,
+            auto_force_reclaim_dead_spokes: true,
+        },
+        sandbox: SandboxConfig {
+            driver: "auto",
+            vmm_binary: "firecracker",
+            oci_binary: "docker",
+            oci_runtime: "",
+            incus_socket: "/var/lib/incus/unix.socket",
+            plugin_socket: "/run/acr/driver-plugin.sock",
+            deny_rfc1918_egress: true,
+            egress_allow_endpoints: [],
+        },
+        forges: [],
+    }
+}
+
+priv fn find_entry(entries: [toml.Entry], key: str) -> Option<toml.Value> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn get_table_entries(root: [toml.Entry], section: str) -> Vec<toml.Entry> {
+    if find_entry(root, section) is .Some(v) {
+        if v is .Table { entries } {
+            return entries
+        }
+    }
+    []
+}
+
+priv fn get_str(entries: [toml.Entry], key: str, fallback: str) -> str {
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Str { v: s } {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+priv fn get_u64(entries: [toml.Entry], key: str, fallback: u64) -> u64 {
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Int { v: n } {
+            if n >= 0 {
+                return n.to_u64()
+            }
+        }
+    }
+    fallback
+}
+
+priv fn get_bool(entries: [toml.Entry], key: str, fallback: bool) -> bool {
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Bool { v: b } {
+            return b
+        }
+    }
+    fallback
+}
+
+priv fn get_str_list(entries: [toml.Entry], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find_entry(entries, key) is .Some(v) {
+        if v is .Array { items } {
+            for item in items {
+                if item is .Str { v: s } {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_mode(s: str) -> NodeMode fails { ConfigError } {
+    match s {
+        "solo" => .Solo
+        "hub" => .Hub
+        "spoke" => .Spoke
+        _ => fail ConfigError { message: "invalid node.mode '$s' (expected solo|hub|spoke)" }
+    }
+}
+
+priv fn parse_network_preset(s: str) -> NetworkPreset fails { ConfigError } {
+    match s {
+        "solo" => .Solo
+        "lan" => .Lan
+        "tailscale" => .Tailscale
+        "cloudflare_one" => .CloudflareOne
+        _ => fail ConfigError { message: "invalid network.preset '$s' (expected solo|lan|tailscale|cloudflare_one)" }
+    }
+}
+
+/// Validates critical runtime invariants (including the mathematical fencing inequality
+/// and Cloudflare Tunnel heartbeat constraint `< 100s`).
+pub fn AcrConfig.validate(cfg: AcrConfig) fails { ConfigError } {
+    let f = cfg.fencing
+    if !(f.heartbeat_interval_secs > 0
+        && f.heartbeat_interval_secs < f.hub_disconnect_timeout_secs
+        && f.hub_disconnect_timeout_secs < f.spoke_self_fence_timeout_secs
+        && f.spoke_self_fence_timeout_secs < f.hub_force_reclaim_timeout_secs)
+    {
+        fail ConfigError {
+            message: "fencing timing must satisfy 0 < heartbeat < hub_disconnect < spoke_self_fence < hub_force_reclaim",
+        }
+    }
+    if cfg.network_preset == .CloudflareOne && f.heartbeat_interval_secs >= 45 {
+        fail ConfigError {
+            message: "cloudflare_one preset requires heartbeat_interval_secs < 45 to stay safely below the 100s tunnel idle timeout",
+        }
+    }
+    if cfg.cluster_id.is_empty() || cfg.node_id.is_empty() {
+        fail ConfigError { message: "node.cluster_id and node.node_id must be non-empty" }
+    }
+}
+
+/// Parses and validates a canonical `acr.toml` document.
+pub fn parse_toml(text: str) -> AcrConfig fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        toml.Error { .. } => fail ConfigError { message: "failed to parse TOML syntax" }
+    }
+    let root_entries: Vec<toml.Entry> = match doc {
+        .Table { entries } => entries
+        _ => fail ConfigError { message: "TOML root must be a table" }
+    }
+
+    let cfg = AcrConfig.default_solo()
+    let node = get_table_entries(root_entries.view_of(), "node")
+    let net = get_table_entries(root_entries.view_of(), "network")
+    let fence = get_table_entries(root_entries.view_of(), "fencing")
+    let storage = get_table_entries(root_entries.view_of(), "storage")
+    let sandbox = get_table_entries(root_entries.view_of(), "sandbox")
+
+    cfg.mode = parse_mode(get_str(node.view_of(), "mode", "solo"))?
+    cfg.cluster_id = get_str(node.view_of(), "cluster_id", cfg.cluster_id)
+    cfg.node_id = get_str(node.view_of(), "node_id", cfg.node_id)
+
+    cfg.network_preset = parse_network_preset(get_str(net.view_of(), "preset", "solo"))?
+    cfg.hub_listen = get_str(net.view_of(), "hub_listen", cfg.hub_listen)
+    cfg.hub_url = get_str(net.view_of(), "hub_url", cfg.hub_url)
+    cfg.admin_socket = get_str(net.view_of(), "admin_socket", cfg.admin_socket)
+
+    cfg.db_path = get_str(storage.view_of(), "db_path", cfg.db_path)
+
+    cfg.fencing = FencingConfig {
+        heartbeat_interval_secs: get_u64(fence.view_of(), "heartbeat_interval_secs", 5),
+        hub_disconnect_timeout_secs: get_u64(fence.view_of(), "hub_disconnect_timeout_secs", 15),
+        spoke_self_fence_timeout_secs: get_u64(fence.view_of(), "spoke_self_fence_timeout_secs", 30),
+        hub_force_reclaim_timeout_secs: get_u64(fence.view_of(), "hub_force_reclaim_timeout_secs", 45),
+        auto_force_reclaim_dead_spokes: get_bool(fence.view_of(), "auto_force_reclaim_dead_spokes", true),
+    }
+
+    cfg.sandbox = SandboxConfig {
+        driver: get_str(sandbox.view_of(), "driver", "auto"),
+        vmm_binary: get_str(sandbox.view_of(), "vmm_binary", "firecracker"),
+        oci_binary: get_str(sandbox.view_of(), "oci_binary", "docker"),
+        oci_runtime: get_str(sandbox.view_of(), "oci_runtime", ""),
+        incus_socket: get_str(sandbox.view_of(), "incus_socket", "/var/lib/incus/unix.socket"),
+        plugin_socket: get_str(sandbox.view_of(), "plugin_socket", "/run/acr/driver-plugin.sock"),
+        deny_rfc1918_egress: get_bool(sandbox.view_of(), "deny_rfc1918_egress", true),
+        egress_allow_endpoints: get_str_list(sandbox.view_of(), "egress_allow_endpoints"),
+    }
+
+    if find_entry(root_entries.view_of(), "forges") is .Some(fv) {
+        if fv is .Array { items } {
+            for item in items {
+                if item is .Table { entries: fe } {
+                    cfg.forges.push(ForgeConfig {
+                        id: get_str(fe.view_of(), "id", "default"),
+                        forge_type: get_str(fe.view_of(), "type", "github_scale_set"),
+                        url: get_str(fe.view_of(), "url", ""),
+                        scale_set_name: get_str(fe.view_of(), "scale_set_name", "acr-runners"),
+                        credentials_secret_ref: get_str(fe.view_of(), "credentials_secret_ref", ""),
+                    })
+                }
+            }
+        }
+    }
+
+    cfg.validate()?
+    cfg
+}
+
+pub fn load_file(path: str) -> AcrConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "failed to read config file $path" }
+        std.Malformed { .. } => fail ConfigError { message: "config file $path is not valid UTF-8" }
+    }
+    parse_toml(text)?
+}

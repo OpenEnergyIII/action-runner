@@ -1,0 +1,12 @@
+{
+  "messageId": 42,
+  "messageType": "JobAssigned",
+  "body": {
+    "jobId": "fuzz-job-01",
+    "baseRepository": "OpenEnergyIII/action-runner",
+    "headRepository": "external-user/action-runner",
+    "ref": "refs/pull/7/merge",
+    "isForkPullRequest": true,
+    "labels": ["self-hosted", "linux", "arm64"]
+  }
+}

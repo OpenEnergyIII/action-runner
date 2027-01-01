@@ -1,0 +1,4 @@
+[node]
+mode = "solo"
+cluster_id = "fuzz-solo"
+node_id = "node-01"

@@ -1,0 +1,1150 @@
+namespace acr_net
+
+/// Default maximum HTTP control-plane request body size (1 MiB).
+pub const HUB_MAX_BODY_BYTES: u64 = 1_048_576
+
+/// Single-writer Hub control-plane state machine coupling `acr_core.ClusterState`,
+/// cryptographic lease/join signing (`acr_crypto`), Spoke heartbeat fencing, and command queues.
+pub struct HubRuntimeState {
+    pub cluster_id: str,
+    pub cluster: acr_core.ClusterState,
+    pub hub_key: acr_crypto.SigningKey,
+    pub keyring: acr_crypto.KeyRing,
+    pub pending_cmds: Vec<(str, HubCommand)>,
+    pub spoke_last_seen_s: Vec<(str, u64)>,
+    pub spoke_pubkeys: Vec<(str, str)>,
+    pub jit_by_job: Vec<(str, str)>,
+    pub allow_local_enqueue: bool,
+    pub heartbeat_interval_secs: u64,
+    pub hub_disconnect_timeout_secs: u64,
+    pub spoke_self_fence_timeout_secs: u64,
+    pub hub_force_reclaim_timeout_secs: u64,
+    pub auto_force_reclaim: bool,
+    pub tick_counter: i64,
+}
+
+/// Tuning and fencing timeout parameters for `HubRuntimeState`.
+@derive(Eq, Show, Copy)
+pub struct HubRuntimeOptions {
+    pub allow_local_enqueue: bool = true,
+    pub heartbeat_interval_secs: u64 = 5,
+    pub hub_disconnect_timeout_secs: u64 = 15,
+    pub spoke_self_fence_timeout_secs: u64 = 30,
+    pub hub_force_reclaim_timeout_secs: u64 = 45,
+    pub auto_force_reclaim: bool = true,
+}
+
+pub fn HubRuntimeState.new(
+    cluster_id: str,
+    move hub_key: acr_crypto.SigningKey,
+    allow_local_enqueue: bool = true,
+) -> HubRuntimeState {
+    HubRuntimeState.with_options(
+        cluster_id,
+        move hub_key,
+        HubRuntimeOptions { allow_local_enqueue },
+    )
+}
+
+pub fn HubRuntimeState.with_options(
+    cluster_id: str,
+    move hub_key: acr_crypto.SigningKey,
+    options: HubRuntimeOptions,
+) -> HubRuntimeState {
+    let vk = hub_key.verifying_key()
+    HubRuntimeState {
+        cluster_id: cluster_id.clone(),
+        cluster: acr_core.ClusterState.new(),
+        hub_key: move hub_key,
+        keyring: acr_crypto.KeyRing.new(move vk),
+        pending_cmds: [],
+        spoke_last_seen_s: [],
+        spoke_pubkeys: [],
+        jit_by_job: [],
+        allow_local_enqueue: options.allow_local_enqueue,
+        heartbeat_interval_secs: options.heartbeat_interval_secs,
+        hub_disconnect_timeout_secs: options.hub_disconnect_timeout_secs,
+        spoke_self_fence_timeout_secs: options.spoke_self_fence_timeout_secs,
+        hub_force_reclaim_timeout_secs: options.hub_force_reclaim_timeout_secs,
+        auto_force_reclaim: options.auto_force_reclaim,
+        tick_counter: 0,
+    }
+}
+
+pub fn HubRuntimeState.from_recovered(
+    cluster_id: str,
+    move cluster: acr_core.ClusterState,
+    move hub_key: acr_crypto.SigningKey,
+    options: HubRuntimeOptions = HubRuntimeOptions {},
+) -> HubRuntimeState {
+    let vk = hub_key.verifying_key()
+    HubRuntimeState {
+        cluster_id: cluster_id.clone(),
+        cluster: move cluster,
+        hub_key: move hub_key,
+        keyring: acr_crypto.KeyRing.new(move vk),
+        pending_cmds: [],
+        spoke_last_seen_s: [],
+        spoke_pubkeys: [],
+        jit_by_job: [],
+        allow_local_enqueue: options.allow_local_enqueue,
+        heartbeat_interval_secs: options.heartbeat_interval_secs,
+        hub_disconnect_timeout_secs: options.hub_disconnect_timeout_secs,
+        spoke_self_fence_timeout_secs: options.spoke_self_fence_timeout_secs,
+        hub_force_reclaim_timeout_secs: options.hub_force_reclaim_timeout_secs,
+        auto_force_reclaim: options.auto_force_reclaim,
+        tick_counter: 0,
+    }
+}
+
+// ============================================================================
+// Private Association Helpers
+// ============================================================================
+
+priv fn upsert_spoke_last_seen(mut rt: HubRuntimeState, spoke_id: str, now_s: u64) {
+    for i in 0..rt.spoke_last_seen_s.len() {
+        if rt.spoke_last_seen_s[i].0 == spoke_id {
+            rt.spoke_last_seen_s[i] = (spoke_id.clone(), now_s)
+            return
+        }
+    }
+    rt.spoke_last_seen_s.push((spoke_id.clone(), now_s))
+}
+
+priv fn remove_spoke_last_seen(mut rt: HubRuntimeState, spoke_id: str) {
+    rt.spoke_last_seen_s.retain(|entry: (str, u64)| -> bool { entry.0 != spoke_id })
+}
+
+priv fn upsert_spoke_pubkey(mut rt: HubRuntimeState, spoke_id: str, fp_hex: str) {
+    for i in 0..rt.spoke_pubkeys.len() {
+        if rt.spoke_pubkeys[i].0 == spoke_id {
+            rt.spoke_pubkeys[i] = (spoke_id.clone(), fp_hex.clone())
+            return
+        }
+    }
+    rt.spoke_pubkeys.push((spoke_id.clone(), fp_hex.clone()))
+}
+
+priv fn lookup_spoke_pubkey_fp(rt: HubRuntimeState, spoke_id: str) -> Option<str> {
+    for i in 0..rt.spoke_pubkeys.len() {
+        if rt.spoke_pubkeys[i].0 == spoke_id {
+            return .Some(rt.spoke_pubkeys[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn remove_spoke_pubkey(mut rt: HubRuntimeState, spoke_id: str) {
+    rt.spoke_pubkeys.retain(|entry: (str, str)| -> bool { entry.0 != spoke_id })
+}
+
+pub fn HubRuntimeState.set_job_jit(mut rt: HubRuntimeState, job_id: str, jit_config: str) {
+    for i in 0..rt.jit_by_job.len() {
+        if rt.jit_by_job[i].0 == job_id {
+            rt.jit_by_job[i] = (job_id.clone(), jit_config.clone())
+            return
+        }
+    }
+    rt.jit_by_job.push((job_id.clone(), jit_config.clone()))
+}
+
+priv fn lookup_job_jit(rt: HubRuntimeState, job_id: str) -> Option<str> {
+    for i in 0..rt.jit_by_job.len() {
+        if rt.jit_by_job[i].0 == job_id {
+            return .Some(rt.jit_by_job[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn remove_job_jit(mut rt: HubRuntimeState, job_id: str) {
+    rt.jit_by_job.retain(|entry: (str, str)| -> bool { entry.0 != job_id })
+}
+
+priv fn queue_spoke_cmd(mut rt: HubRuntimeState, spoke_id: str, move cmd: HubCommand) {
+    rt.pending_cmds.push((spoke_id.clone(), move cmd))
+}
+
+priv fn has_queued_teardown(rt: HubRuntimeState, spoke_id: str, job_id: str, generation: u64) -> bool {
+    for i in 0..rt.pending_cmds.len() {
+        if rt.pending_cmds[i].0 == spoke_id
+            && rt.pending_cmds[i].1.kind == .FencedTeardown
+            && rt.pending_cmds[i].1.job_id == job_id
+            && rt.pending_cmds[i].1.generation == generation
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn drain_spoke_cmds(mut rt: HubRuntimeState, spoke_id: str) -> Vec<HubCommand> {
+    let old = std.mem.replace(mut rt.pending_cmds, [])
+    let matched: Vec<HubCommand> = []
+    let keep: Vec<(str, HubCommand)> = []
+    old.drain_with(|move entry: (str, HubCommand)| {
+        let (target_spoke, cmd) = move entry
+        if target_spoke == spoke_id {
+            matched.push(move cmd)
+        } else {
+            keep.push((move target_spoke, move cmd))
+        }
+    })
+    rt.pending_cmds = move keep
+    matched
+}
+
+priv fn clear_spoke_cmds(mut rt: HubRuntimeState, spoke_id: str) {
+    rt.pending_cmds.retain(|entry: (str, HubCommand)| -> bool { entry.0 != spoke_id })
+}
+
+priv fn find_spoke_index(rt: HubRuntimeState, spoke_id: str) -> Option<u64> {
+    for i in 0..rt.cluster.spokes.len() {
+        if rt.cluster.spokes[i].spoke_id == spoke_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_job_index(rt: HubRuntimeState, job_id: str) -> Option<u64> {
+    for i in 0..rt.cluster.jobs.len() {
+        if rt.cluster.jobs[i].job_id == job_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_lease_index(rt: HubRuntimeState, job_id: str, generation: u64) -> Option<u64> {
+    for i in 0..rt.cluster.leases.len() {
+        if rt.cluster.leases[i].job_id == job_id && rt.cluster.leases[i].generation == generation {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_hex_32_opt(hex_s: str) -> Option<[u8; 32]> {
+    if hex_s.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(hex_s, mut out) catch {
+        std.Malformed { .. } => return .None
+    }
+    if n != 32 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn strip_query_path(path: str) -> str {
+    let trimmed = path.trim()
+    let q_res = try trimmed.find("?")
+    if q_res is .Ok(idx) {
+        trimmed[0..idx].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn json_simple(status: u16, ok: bool, message: str) -> (u16, str) {
+    (status, std.json.encode(SimpleResponse { ok, message: message.clone() }))
+}
+
+// ============================================================================
+// Fencing & Deterministic Scheduler Dispatch
+// ============================================================================
+
+/// Evaluates Spoke heartbeat timeouts against `now_s`:
+/// 1. Spokes silent for `>= hub_disconnect_timeout_secs` transition offline and enter `Reclaiming`.
+/// 2. Spokes silent for `>= hub_force_reclaim_timeout_secs` are marked `fenced = true`; when
+///    `auto_force_reclaim` is enabled, their `Reclaiming` leases are force-reclaimed and re-queued.
+pub fn HubRuntimeState.tick_fencing(mut rt: HubRuntimeState, now_s: u64) {
+    let mutated = false
+    for i in 0..rt.spoke_last_seen_s.len() {
+        let spoke_id = rt.spoke_last_seen_s[i].0.clone()
+        let last_seen = rt.spoke_last_seen_s[i].1
+        let elapsed = if now_s >= last_seen { now_s - last_seen } else { 0 }
+
+        if elapsed >= rt.hub_disconnect_timeout_secs {
+            if rt.cluster.spoke_disconnect(spoke_id) {
+                mutated = true
+            }
+        }
+
+        if elapsed >= rt.hub_force_reclaim_timeout_secs {
+            if rt.cluster.mark_spoke_fenced(spoke_id) {
+                mutated = true
+            }
+            if rt.auto_force_reclaim {
+                let to_reclaim: Vec<(str, u64)> = []
+                for li in 0..rt.cluster.leases.len() {
+                    if rt.cluster.leases[li].spoke_id == spoke_id
+                        && rt.cluster.leases[li].phase == .Reclaiming
+                    {
+                        to_reclaim.push((
+                            rt.cluster.leases[li].job_id.clone(),
+                            rt.cluster.leases[li].generation,
+                        ))
+                    }
+                }
+                for (job_id, gen) in to_reclaim {
+                    if rt.cluster.force_reclaim_fenced_lease(job_id, spoke_id, gen) {
+                        mutated = true
+                    }
+                }
+            }
+        }
+    }
+    if mutated {
+        rt.tick_counter += 1
+    }
+}
+
+/// Schedules eligible queued jobs onto online Spokes, transitions `Minting -> PendingAck`,
+/// signs `LeaseTokenClaimsV1` with `hub_key`, and enqueues `LaunchLease` commands for Spokes.
+pub fn HubRuntimeState.schedule_and_dispatch(
+    mut rt: HubRuntimeState,
+    now_s: u64,
+) needs { crypto.Crypto } {
+    let max_steps = rt.cluster.jobs.len()
+    let step: u64 = 0
+    while step < max_steps {
+        step += 1
+        let effects = rt.cluster.assign_one()
+        if effects.is_empty() {
+            break
+        }
+        rt.tick_counter += 1
+
+        for eff in effects {
+            if eff is .RequestForgeJit { job_id, spoke_id, generation } {
+                let .Some(li) = find_lease_index(rt, job_id, generation) else {
+                    let _ = rt.cluster.forge_jit_mint_failed(job_id, generation)
+                    return
+                }
+                let .Some(ji) = find_job_index(rt, job_id) else {
+                    let _ = rt.cluster.forge_jit_mint_failed(job_id, generation)
+                    return
+                }
+
+                let spoke_fp = match lookup_spoke_pubkey_fp(rt, spoke_id) {
+                    .Some(fp) => fp
+                    .None => acr_crypto.pubkey_fingerprint_hex(std.bytes.of_str(spoke_id))
+                }
+                if rt.keyring.is_spoke_revoked(spoke_fp) {
+                    let _ = rt.cluster.forge_jit_mint_failed(job_id, generation)
+                    return
+                }
+
+                let stored_jit = lookup_job_jit(rt, job_id) ?? ""
+                let jit_cfg = if stored_jit.is_empty() {
+                    "jit-${rt.cluster_id}-$job_id-gen-$generation"
+                } else {
+                    stored_jit
+                }
+
+                let lease_rec = rt.cluster.leases[li].clone()
+                let job_rec = rt.cluster.jobs[ji].clone()
+                let issued_at_s = now_s.to_i64()
+                let expires_at_s = issued_at_s + 3600i64
+                let jti = "lease-${rt.cluster_id}-$job_id-gen-$generation"
+                let claims = acr_crypto.LeaseTokenClaimsV1.from_lease(
+                    jti,
+                    rt.hub_key.key_id,
+                    lease_rec,
+                    job_rec,
+                    spoke_fp,
+                    issued_at_s,
+                    expires_at_s,
+                )
+
+                let sign_res = try acr_crypto.sign_lease_token(rt.hub_key, claims)
+                let .Ok(signed_token) = move sign_res else {
+                    let _ = rt.cluster.forge_jit_mint_failed(job_id, generation)
+                    return
+                }
+                let signed_lease_json = std.json.encode(signed_token)
+                let image_ref = match rt.cluster.leases[li].guest_os {
+                    .Darwin => "acr-macos-arm64:default"
+                    .Linux => "acr-linux:default"
+                }
+
+                let dispatch_effects = rt.cluster.forge_jit_minted(job_id, generation)
+                for deff in dispatch_effects {
+                    if deff is .DispatchLease { job_id: d_job, spoke_id: d_spoke, generation: d_gen, strict_vm } {
+                        queue_spoke_cmd(
+                            mut rt,
+                            d_spoke,
+                            HubCommand {
+                                kind: .LaunchLease,
+                                job_id: d_job.clone(),
+                                generation: d_gen,
+                                strict_vm,
+                                image_ref: image_ref.clone(),
+                                jit_config: jit_cfg.clone(),
+                                signed_lease_json: signed_lease_json.clone(),
+                                cache_url: "",
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Materializes `ClusterStatusResponse` from current `HubRuntimeState`.
+pub fn HubRuntimeState.build_status_response(rt: HubRuntimeState) -> ClusterStatusResponse {
+    let spokes_total = rt.cluster.spokes.len()
+    let spokes_online: u64 = 0
+    for i in 0..rt.cluster.spokes.len() {
+        if rt.cluster.spokes[i].online {
+            spokes_online += 1
+        }
+    }
+
+    let jobs_queued: u64 = 0
+    let jobs_running: u64 = 0
+    let jobs_done: u64 = 0
+    for i in 0..rt.cluster.jobs.len() {
+        match rt.cluster.jobs[i].status {
+            .Queued => { jobs_queued += 1 }
+            .Running => { jobs_running += 1 }
+            .Done => { jobs_done += 1 }
+            .Leased | .Cancelled | .Failed => {}
+        }
+    }
+
+    let leases_active: u64 = 0
+    let leases_reclaiming: u64 = 0
+    for i in 0..rt.cluster.leases.len() {
+        match rt.cluster.leases[i].phase {
+            .Active => { leases_active += 1 }
+            .Reclaiming => { leases_reclaiming += 1 }
+            .Minting | .PendingAck => {}
+        }
+    }
+
+    ClusterStatusResponse {
+        cluster_id: rt.cluster_id.clone(),
+        spokes_total,
+        spokes_online,
+        jobs_queued,
+        jobs_running,
+        jobs_done,
+        leases_active,
+        leases_reclaiming,
+        next_generation: rt.cluster.next_generation,
+        spokes: rt.cluster.spokes.clone(),
+        jobs: rt.cluster.jobs.clone(),
+        leases: rt.cluster.leases.clone(),
+    }
+}
+
+// ============================================================================
+// Pure HTTP Control-Plane Route Handlers
+// ============================================================================
+
+priv fn handle_enroll(
+    mut rt: HubRuntimeState,
+    body: str,
+    now_s: u64,
+) -> (u16, str) needs { crypto.Crypto } {
+    let req = std.json.decode<EnrollRequest>(body) catch {
+        std.json.Bad { .. } => return json_simple(400, false, "invalid enroll request JSON")
+    }
+    let spoke_id = req.spoke_id.trim()
+    if spoke_id.is_empty() {
+        return json_simple(400, false, "spoke_id must not be empty")
+    }
+    if !rt.cluster_id.is_empty() && req.cluster_id != rt.cluster_id {
+        return json_simple(403, false, "cluster_id mismatch")
+    }
+
+    let .Some(pk_bytes) = decode_hex_32_opt(req.pubkey_hex) else {
+        return json_simple(400, false, "invalid spoke pubkey_hex")
+    }
+    let computed_fp = acr_crypto.pubkey_fingerprint_hex(pk_bytes)
+    if req.pubkey_fp_hex != computed_fp {
+        return json_simple(400, false, "pubkey_fp_hex does not match pubkey_hex")
+    }
+    if rt.keyring.is_spoke_revoked(computed_fp) {
+        return json_simple(403, false, "spoke public key is revoked")
+    }
+
+    let signed_jt = std.json.decode<acr_crypto.SignedJoinToken>(req.join_token_json) catch {
+        std.json.Bad { .. } => return json_simple(403, false, "invalid join_token_json")
+    }
+    let jt_res = try acr_crypto.verify_join_token(
+        rt.keyring,
+        signed_jt,
+        rt.cluster_id,
+        now_s.to_i64(),
+    )
+    let .Ok(jt_claims) = move jt_res else {
+        return json_simple(403, false, "join token verification failed")
+    }
+    if jt_claims.spoke_id != "*" && jt_claims.spoke_id != spoke_id {
+        return json_simple(403, false, "join token spoke_id mismatch")
+    }
+
+    let .Some(host_os) = parse_os_family(req.host_os) else {
+        return json_simple(400, false, "unsupported host_os '${req.host_os}'")
+    }
+    let .Some(arch) = parse_cpu_arch(req.arch) else {
+        return json_simple(400, false, "unsupported arch '${req.arch}'")
+    }
+
+    let total = acr_core.Resources {
+        cpu_milli: req.total_cpu_milli,
+        mem_mb: req.total_mem_mb,
+        disk_mb: req.total_disk_mb,
+    }
+    let spoke_rec = acr_core.SpokeRecord {
+        spoke_id: spoke_id.clone(),
+        host_os,
+        arch,
+        driver_id: req.driver_id.clone(),
+        supports_strict_vm: req.supports_strict_vm,
+        labels: req.labels.clone(),
+        total,
+        free: total,
+        max_darwin_vms: req.max_darwin_vms,
+        online: true,
+        draining: false,
+        fenced: false,
+    }
+    let effects = rt.cluster.register_or_update_spoke(move spoke_rec)
+    for eff in effects {
+        if eff is .RejectCapacityUpdate { reason, .. } {
+            return json_simple(400, false, reason)
+        }
+    }
+
+    upsert_spoke_pubkey(mut rt, spoke_id, computed_fp)
+    upsert_spoke_last_seen(mut rt, spoke_id, now_s)
+
+    for li in 0..rt.cluster.leases.len() {
+        if rt.cluster.leases[li].spoke_id == spoke_id
+            && rt.cluster.leases[li].phase == .Reclaiming
+        {
+            let jid = rt.cluster.leases[li].job_id.clone()
+            let gen = rt.cluster.leases[li].generation
+            if !has_queued_teardown(rt, spoke_id, jid, gen) {
+                queue_spoke_cmd(mut rt, spoke_id, HubCommand.fenced_teardown(jid, gen))
+            }
+        }
+    }
+
+    rt.tick_counter += 1
+    let resp = EnrollResponse {
+        ok: true,
+        cluster_id: rt.cluster_id.clone(),
+        spoke_id,
+        hub_verifying_key: rt.hub_key.verifying_key(),
+        heartbeat_interval_secs: rt.heartbeat_interval_secs,
+        spoke_self_fence_timeout_secs: rt.spoke_self_fence_timeout_secs,
+    }
+    (200, std.json.encode(resp))
+}
+
+priv fn handle_heartbeat(
+    mut rt: HubRuntimeState,
+    body: str,
+    now_s: u64,
+) -> (u16, str) needs { crypto.Crypto } {
+    let req = std.json.decode<HeartbeatRequest>(body) catch {
+        std.json.Bad { .. } => return json_simple(400, false, "invalid heartbeat request JSON")
+    }
+    let .Some(si) = find_spoke_index(rt, req.spoke_id) else {
+        return json_simple(404, false, "unknown spoke_id")
+    }
+    if lookup_spoke_pubkey_fp(rt, req.spoke_id) is .Some(fp) {
+        if rt.keyring.is_spoke_revoked(fp) {
+            return json_simple(403, false, "spoke is revoked")
+        }
+    }
+
+    upsert_spoke_last_seen(mut rt, req.spoke_id, now_s)
+    if !rt.cluster.spokes[si].online {
+        let reconn_effects = rt.cluster.spoke_reconnect(req.spoke_id)
+        for eff in reconn_effects {
+            if eff is .SendTeardown { job_id, spoke_id, generation } {
+                if !has_queued_teardown(rt, spoke_id, job_id, generation) {
+                    queue_spoke_cmd(mut rt, spoke_id, HubCommand.fenced_teardown(job_id, generation))
+                }
+            }
+        }
+    }
+
+    rt.schedule_and_dispatch(now_s)
+    let commands = drain_spoke_cmds(mut rt, req.spoke_id)
+    rt.tick_counter += 1
+    let resp = HeartbeatResponse {
+        ok: true,
+        server_time_s: now_s,
+        commands: move commands,
+    }
+    (200, std.json.encode(resp))
+}
+
+priv fn handle_report(
+    mut rt: HubRuntimeState,
+    body: str,
+    now_s: u64,
+) -> (u16, str) needs { crypto.Crypto } {
+    let req = std.json.decode<LeaseReportRequest>(body) catch {
+        std.json.Bad { .. } => return json_simple(400, false, "invalid lease report JSON")
+    }
+    if find_spoke_index(rt, req.spoke_id).is_none() {
+        return json_simple(404, false, "unknown spoke_id")
+    }
+    if lookup_spoke_pubkey_fp(rt, req.spoke_id) is .Some(fp) {
+        if rt.keyring.is_spoke_revoked(fp) {
+            return json_simple(403, false, "spoke is revoked")
+        }
+    }
+
+    upsert_spoke_last_seen(mut rt, req.spoke_id, now_s)
+    match req.kind {
+        .AckStart => {
+            if !rt.cluster.ack_lease_start(req.job_id, req.spoke_id, req.generation) {
+                return json_simple(400, false, "ack_lease_start rejected")
+            }
+        }
+        .BootFailed => {
+            if !rt.cluster.lease_boot_failed(req.job_id, req.spoke_id, req.generation) {
+                return json_simple(400, false, "lease_boot_failed rejected")
+            }
+            rt.schedule_and_dispatch(now_s)
+        }
+        .Completed => {
+            if !rt.cluster.complete_job(req.job_id, req.spoke_id, req.generation) {
+                return json_simple(400, false, "complete_job rejected")
+            }
+            remove_job_jit(mut rt, req.job_id)
+            rt.schedule_and_dispatch(now_s)
+        }
+        .Reclaimed => {
+            if !rt.cluster.reclaim_lease(req.job_id, req.spoke_id, req.generation) {
+                return json_simple(400, false, "reclaim_lease rejected")
+            }
+            rt.schedule_and_dispatch(now_s)
+        }
+    }
+
+    rt.tick_counter += 1
+    json_simple(200, true, "accepted")
+}
+
+priv fn handle_spoke_drain(
+    mut rt: HubRuntimeState,
+    body: str,
+    draining: bool,
+    now_s: u64,
+) -> (u16, str) needs { crypto.Crypto } {
+    let req = std.json.decode<SpokeTargetRequest>(body) catch {
+        std.json.Bad { .. } => return json_simple(400, false, "invalid spoke target request JSON")
+    }
+    if !rt.cluster.set_spoke_drain(req.spoke_id, draining) {
+        return json_simple(404, false, "unknown spoke_id")
+    }
+    if draining {
+        queue_spoke_cmd(mut rt, req.spoke_id, HubCommand.drain_notice())
+        rt.tick_counter += 1
+        json_simple(200, true, "spoke draining")
+    } else {
+        rt.tick_counter += 1
+        rt.schedule_and_dispatch(now_s)
+        json_simple(200, true, "spoke undrained")
+    }
+}
+
+priv fn handle_spoke_evict(
+    mut rt: HubRuntimeState,
+    body: str,
+    now_s: u64,
+) -> (u16, str) needs { crypto.Crypto } {
+    let req = std.json.decode<SpokeTargetRequest>(body) catch {
+        std.json.Bad { .. } => return json_simple(400, false, "invalid spoke target request JSON")
+    }
+    let .Some(si) = find_spoke_index(rt, req.spoke_id) else {
+        return json_simple(404, false, "unknown spoke_id")
+    }
+
+    let held_leases: Vec<(str, u64)> = []
+    for li in 0..rt.cluster.leases.len() {
+        if rt.cluster.leases[li].spoke_id == req.spoke_id {
+            held_leases.push((
+                rt.cluster.leases[li].job_id.clone(),
+                rt.cluster.leases[li].generation,
+            ))
+        }
+    }
+
+    if !held_leases.is_empty() && !req.force {
+        return json_simple(400, false, "spoke holds active leases; drain first or pass force=true")
+    }
+
+    if lookup_spoke_pubkey_fp(rt, req.spoke_id) is .Some(fp) {
+        rt.keyring.revoke_spoke(fp)
+    }
+
+    if !held_leases.is_empty() {
+        let _ = rt.cluster.spoke_disconnect(req.spoke_id)
+        let _ = rt.cluster.mark_spoke_fenced(req.spoke_id)
+        for (job_id, gen) in held_leases {
+            let _ = rt.cluster.force_reclaim_fenced_lease(job_id, req.spoke_id, gen)
+        }
+    }
+
+    let _ = rt.cluster.spokes.try_remove(si)
+    remove_spoke_last_seen(mut rt, req.spoke_id)
+    remove_spoke_pubkey(mut rt, req.spoke_id)
+    clear_spoke_cmds(mut rt, req.spoke_id)
+
+    rt.tick_counter += 1
+    rt.schedule_and_dispatch(now_s)
+    json_simple(200, true, "spoke evicted")
+}
+
+priv fn handle_job_cancel(mut rt: HubRuntimeState, body: str) -> (u16, str) {
+    let req = std.json.decode<CancelJobRequest>(body) catch {
+        std.json.Bad { .. } => return json_simple(400, false, "invalid cancel job request JSON")
+    }
+    if find_job_index(rt, req.job_id).is_none() {
+        return json_simple(404, false, "unknown job_id")
+    }
+    let effects = rt.cluster.cancel_job(req.job_id)
+    for eff in effects {
+        if eff is .SendTeardown { job_id, spoke_id, generation } {
+            if !has_queued_teardown(rt, spoke_id, job_id, generation) {
+                queue_spoke_cmd(mut rt, spoke_id, HubCommand.fenced_teardown(job_id, generation))
+            }
+        }
+    }
+    remove_job_jit(mut rt, req.job_id)
+    rt.tick_counter += 1
+    json_simple(200, true, "job cancelled")
+}
+
+priv fn handle_debug_enqueue(mut rt: HubRuntimeState, body: str) -> (u16, str) {
+    if !rt.allow_local_enqueue {
+        return json_simple(403, false, "local debug enqueue disabled")
+    }
+    let req = std.json.decode<DebugEnqueueRequest>(body) catch {
+        std.json.Bad { .. } => return json_simple(400, false, "invalid debug enqueue request JSON")
+    }
+    let job_id = req.job_id.trim()
+    if job_id.is_empty() {
+        return json_simple(400, false, "job_id must not be empty")
+    }
+    let .Some(req_os) = parse_os_family(req.required_os) else {
+        return json_simple(400, false, "unsupported required_os '${req.required_os}'")
+    }
+    let .Some(req_arch) = parse_cpu_arch(req.required_arch) else {
+        return json_simple(400, false, "unsupported required_arch '${req.required_arch}'")
+    }
+
+    let repo_name = if req.repo_full_name.trim().is_empty() {
+        "local/repo"
+    } else {
+        req.repo_full_name.trim()
+    }
+    let base_branch = if req.base_branch.trim().is_empty() {
+        "main"
+    } else {
+        req.base_branch.trim()
+    }
+    let head_scope = if req.head_scope.trim().is_empty() {
+        base_branch.clone()
+    } else {
+        req.head_scope.trim()
+    }
+
+    let job = acr_core.JobRecord {
+        job_id: job_id.clone(),
+        forge_id: "debug",
+        repo_full_name: repo_name,
+        required_os: req_os,
+        required_arch: req_arch,
+        required_labels: req.labels.clone(),
+        resources: acr_core.Resources {
+            cpu_milli: req.cpu_milli,
+            mem_mb: req.mem_mb,
+            disk_mb: req.disk_mb,
+        },
+        is_untrusted_fork: req.is_untrusted_fork,
+        base_branch,
+        head_scope,
+        status: .Queued,
+        retry_count: 0,
+        max_retries: 2,
+    }
+    if !rt.cluster.enqueue_job(move job) {
+        return json_simple(400, false, "duplicate job_id")
+    }
+    if !req.jit_config.is_empty() {
+        rt.set_job_jit(job_id, req.jit_config)
+    }
+    rt.tick_counter += 1
+    json_simple(200, true, "enqueued")
+}
+
+/// Pure socket-free HTTP control router returning `(status_code, json_body)`.
+///
+/// Supported routes:
+/// - `GET  /healthz`
+/// - `POST /v2/spoke/enroll`
+/// - `POST /v2/spoke/heartbeat`
+/// - `POST /v2/spoke/report`
+/// - `GET  /v2/ctl/status`
+/// - `POST /v2/ctl/spoke/drain`
+/// - `POST /v2/ctl/spoke/undrain`
+/// - `POST /v2/ctl/spoke/evict`
+/// - `POST /v2/ctl/job/cancel`
+/// - `POST /v2/debug/enqueue`
+pub fn HubRuntimeState.handle_http_request(
+    mut rt: HubRuntimeState,
+    method: str,
+    path: str,
+    body: str,
+    now_s: u64,
+) -> (u16, str) needs { crypto.Crypto } {
+    let clean_method = method.trim()
+    let clean_path = strip_query_path(path)
+
+    match clean_path {
+        "/healthz" => {
+            if clean_method == "GET" || clean_method == "HEAD" {
+                json_simple(200, true, "ok")
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/spoke/enroll" => {
+            if clean_method == "POST" {
+                handle_enroll(mut rt, body, now_s)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/spoke/heartbeat" => {
+            if clean_method == "POST" {
+                handle_heartbeat(mut rt, body, now_s)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/spoke/report" => {
+            if clean_method == "POST" {
+                handle_report(mut rt, body, now_s)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/ctl/status" => {
+            if clean_method == "GET" || clean_method == "HEAD" {
+                (200, std.json.encode(rt.build_status_response()))
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/ctl/spoke/drain" => {
+            if clean_method == "POST" {
+                handle_spoke_drain(mut rt, body, true, now_s)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/ctl/spoke/undrain" => {
+            if clean_method == "POST" {
+                handle_spoke_drain(mut rt, body, false, now_s)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/ctl/spoke/evict" => {
+            if clean_method == "POST" {
+                handle_spoke_evict(mut rt, body, now_s)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/ctl/job/cancel" => {
+            if clean_method == "POST" {
+                handle_job_cancel(mut rt, body)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        "/v2/debug/enqueue" => {
+            if clean_method == "POST" {
+                handle_debug_enqueue(mut rt, body)
+            } else {
+                json_simple(405, false, "method not allowed")
+            }
+        }
+        _ => json_simple(404, false, "not found")
+    }
+}
+
+priv fn event_kind_for_route(path: str) -> str {
+    match strip_query_path(path) {
+        "/v2/spoke/enroll" => "SpokeEnroll"
+        "/v2/spoke/heartbeat" => "SpokeHeartbeat"
+        "/v2/spoke/report" => "SpokeReport"
+        "/v2/ctl/spoke/drain" => "AdminSpokeDrain"
+        "/v2/ctl/spoke/undrain" => "AdminSpokeUndrain"
+        "/v2/ctl/spoke/evict" => "AdminSpokeEvict"
+        "/v2/ctl/job/cancel" => "AdminJobCancel"
+        "/v2/debug/enqueue" => "DebugEnqueue"
+        _ => "HubMutation"
+    }
+}
+
+/// Executes `handle_http_request` and commits both the FSM WAL event (`acr_store.append_event`)
+/// and materialized cluster snapshot (`acr_store.save_cluster_snapshot`) on every mutating request.
+pub fn HubRuntimeState.handle_http_request_persisted(
+    mut rt: HubRuntimeState,
+    method: str,
+    path: str,
+    body: str,
+    now_s: u64,
+) -> (u16, str) needs { crypto.Crypto, sql.Db } fails { sql.Error } {
+    let before_tick = rt.tick_counter
+    let (status, resp_json) = rt.handle_http_request(method, path, body, now_s)
+    if rt.tick_counter != before_tick {
+        let ev_payload = if body.is_empty() { "{}" } else { body }
+        let recorded_ms = (now_s * 1000).to_i64()
+        let _ = acr_store.append_event(
+            rt.tick_counter,
+            event_kind_for_route(path),
+            ev_payload,
+            recorded_ms,
+        )?
+        acr_store.save_cluster_snapshot(rt.cluster)?
+    }
+    (status, resp_json)
+}
+
+// ============================================================================
+// HTTP/1.1 Wire Framing & Persisted `http.ConnHandler` Implementation
+// ============================================================================
+
+/// Writes a clean HTTP/1.1 response with `Content-Type: application/json`, exact `Content-Length`,
+/// optional `Date` header line, and `Connection: close` when `close` is true.
+pub fn write_http_json_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    json_body: str,
+    date: [u8],
+    close: bool,
+    mode: http.BodyMode = http.BodyMode.Full,
+) {
+    let resp = http.Response.text(status, json_body.clone()).with_content_type("application/json")
+    http.write_response(mut tx, move resp, date, close, mode)
+}
+
+priv fn wall_clock_secs() -> u64 needs { std.sys.Clock } {
+    let wall_ns = std.sys.Clock.wall().ns
+    if wall_ns > 0 {
+        return (wall_ns / 1_000_000_000).to_u64()
+    }
+    std.sys.Clock.now() / 1_000_000_000
+}
+
+/// Persisted Hub HTTP/1.1 handler wrapping `HubRuntimeState` and committing every mutating request
+/// to `acr_store` (`append_event` + `save_cluster_snapshot`).
+///
+/// Paired with `HubConnLayer` (`http.ConnHandler`, Blood `pkg/http`'s service-based `http.Handler`
+/// counterpart allowing `needs { crypto.Crypto, sql.Db, std.sys.Clock }`).
+pub struct HubHttpHandler {
+    pub state: HubRuntimeState,
+    pub max_body_bytes: u64,
+}
+
+pub fn HubHttpHandler.new(
+    move state: HubRuntimeState,
+    max_body_bytes: u64 = HUB_MAX_BODY_BYTES,
+) -> HubHttpHandler {
+    HubHttpHandler {
+        state: move state,
+        max_body_bytes,
+    }
+}
+
+/// Pre-body HTTP/1.1 head validator matching `http.Handler.check_head` / `http.ConnHandler.check_head`.
+pub fn HubHttpHandler.check_head(
+    mut h: HubHttpHandler,
+    head: http.RequestHead,
+    rx: [u8],
+    date: [u8],
+    mut tx: std.bytes.Bytes,
+) -> bool {
+    let _ = rx
+    if head.upgrade {
+        let (_, err_json) = json_simple(400, false, "protocol upgrade not supported")
+        write_http_json_response(mut tx, 400, err_json, date, true)
+        return false
+    }
+    if !head.chunked && head.content_length > h.max_body_bytes {
+        let (_, err_json) = json_simple(413, false, "request body exceeds maximum size")
+        write_http_json_response(mut tx, 413, err_json, date, true)
+        return false
+    }
+    true
+}
+
+/// Processes a wire HTTP/1.1 request at explicit timestamp `now_s`, persisting mutations to SQLite
+/// WAL via `acr_store.append_event` & `acr_store.save_cluster_snapshot` and writing the framed
+/// HTTP/1.1 JSON response into `tx`.
+pub fn HubHttpHandler.handle_wire_at(
+    mut h: HubHttpHandler,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+    now_s: u64,
+) needs { crypto.Crypto, sql.Db } {
+    let mode = if req.head.method == http.Method.Head {
+        http.BodyMode.HeadOnly
+    } else {
+        http.BodyMode.Full
+    }
+    let off = req.body.off.to_u64()
+    let body_len = req.body.len.to_u64()
+    if body_len > h.max_body_bytes || off + body_len > rx.len() {
+        let (_, err_json) = json_simple(400, false, "malformed or oversized request body")
+        write_http_json_response(mut tx, 400, err_json, date, close, mode)
+        return
+    }
+
+    let body_res = try std.text.from_utf8_slice(rx[off..(off + body_len)])
+    let .Ok(body_str) = move body_res else {
+        let (_, err_json) = json_simple(400, false, "request body is not valid UTF-8")
+        write_http_json_response(mut tx, 400, err_json, date, close, mode)
+        return
+    }
+
+    let method = http.method_name(req.head.method)
+    let path = http.path(rx, req.head)
+    let persisted_res = try h.state.handle_http_request_persisted(method, path, body_str, now_s)
+    match move persisted_res {
+        .Ok((status, resp_json)) => {
+            write_http_json_response(mut tx, status, resp_json, date, close, mode)
+        }
+        .Err(_err) => {
+            let (_, err_json) = json_simple(500, false, "database persistence failure")
+            write_http_json_response(mut tx, 500, err_json, date, close, mode)
+        }
+    }
+}
+
+/// Processes a wire HTTP/1.1 request using `std.sys.Clock` for `now_s`.
+pub fn HubHttpHandler.handle_wire(
+    mut h: HubHttpHandler,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) needs { crypto.Crypto, sql.Db, std.sys.Clock } {
+    let now_s = wall_clock_secs()
+    h.handle_wire_at(req, rx, date, close, mut tx, now_s)
+}
+
+/// Runs periodic `tick_fencing` and `schedule_and_dispatch`, committing any state mutations
+/// durably to SQLite WAL (`acr_store`).
+pub fn HubHttpHandler.tick_persisted(
+    mut h: HubHttpHandler,
+    now_s: u64,
+) needs { crypto.Crypto, sql.Db } fails { sql.Error } {
+    let before_tick = h.state.tick_counter
+    h.state.tick_fencing(now_s)
+    h.state.schedule_and_dispatch(now_s)
+    if h.state.tick_counter != before_tick {
+        let _ = acr_store.append_event(
+            h.state.tick_counter,
+            "PeriodicTick",
+            "{\"now_s\":$now_s}",
+            (now_s * 1000).to_i64(),
+        )?
+        acr_store.save_cluster_snapshot(h.state.cluster)?
+    }
+}
+
+/// Service-based `http.ConnHandler` layer bridging `HubHttpHandler` into Blood `pkg/http`'s
+/// non-blocking `http.Reactor` and `http.received_handler_service` while preserving static
+/// `crypto.Crypto` and `sql.Db` capabilities.
+pub layer HubConnLayer(
+    shared: std.sync.Shared<std.sync.Mutex<HubHttpHandler>>,
+): http.ConnHandler needs { crypto.Crypto, sql.Db, std.sys.Clock } {
+    fn check_head(
+        head: http.RequestHead,
+        rx: [u8],
+        date: [u8],
+        mut tx: std.bytes.Bytes,
+    ) -> bool {
+        std.sync.Shared.with_mutex<HubHttpHandler, bool>(shared, |mut h: HubHttpHandler| -> bool {
+            h.check_head(head, rx, date, mut tx)
+        })
+    }
+
+    fn handle(
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) {
+        std.sync.Shared.with_mutex<HubHttpHandler, ()>(shared, |mut h: HubHttpHandler| {
+            h.handle_wire(req, rx, date, close, mut tx)
+        })
+    }
+}
+
+/// Serves `HubHttpHandler` over a borrowed non-blocking listener socket (effectful counterpart to
+/// `http.serve_handler`), running periodic fencing & scheduler ticks every `tick_ms` and invoking
+/// `on_tick` on each reactor cycle until `http.TickAction.Stop` or task scope cancellation.
+pub fn serve_hub_on(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<HubHttpHandler>>,
+    config: http.Config,
+    max_conns: u64,
+    tick_ms: u64,
+    on_tick: |u64| -> http.TickAction,
+) needs { crypto.Crypto, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let lfd = listener.borrow()
+    let raw = lfd.raw_fd()
+    let sockets = http.SocketTransport { listener: lfd }
+    let reactor = http.Reactor.open(config, raw, max_conns)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let eff_tick_ms: u64 = if tick_ms == 0 { 1000 } else { tick_ms }
+
+    provide { HubConnLayer(shared) } {
+        while !std.tasks.scope_cancelled() {
+            let mono_ms = std.sys.Clock.now() / 1_000_000
+            reactor.wait_capped(mono_ms, eff_tick_ms)?
+            let now = date.now()
+            reactor.dispatch_handler_service_sockets(sockets, now)?
+            let wall_s = wall_clock_secs()
+            let tick_res = std.sync.Shared.with_mutex<HubHttpHandler, Result<(), sql.Error>>(
+                shared,
+                |mut h: HubHttpHandler| -> Result<(), sql.Error> {
+                    try h.tick_persisted(wall_s)
+                },
+            )
+            tick_res?
+            if on_tick(now.ms) == http.TickAction.Stop {
+                break
+            }
+        }
+    }
+}

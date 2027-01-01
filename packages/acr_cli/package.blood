@@ -1,0 +1,22 @@
+/// Root `acr` single-binary CLI composing Hub, Spoke, Solo, PKI, Ctl, Doctor, Verify,
+/// and audited AWS-LC TLS/Crypto (`tls.awslc` + `crypto.awslc`).
+Package {
+    name: "acr_cli"
+    entry: "acr_cli.main"
+    src: "."
+    deps: [
+        Dep { name: "acr_core" }
+        Dep { name: "acr_crypto", caps: [.Random] }
+        Dep { name: "acr_config", caps: [.Env, .Fs] }
+        Dep { name: "acr_forge", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "acr_sandbox", caps: [.Fs, .Net, .Process] }
+        Dep { name: "acr_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "acr_net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

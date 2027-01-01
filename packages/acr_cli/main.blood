@@ -1,0 +1,273 @@
+namespace acr_cli
+
+pub const ACR_VERSION: str = "0.1.0"
+
+priv fn usage_text() -> str {
+    """
+acr $ACR_VERSION — Action-Runner (Blood-native, Zero-3rd-Party-Dep Self-Hosted CI Orchestrator)
+
+USAGE:
+  acr doctor [--json]               Inspect this Mac mini / Linux host and recommend the best sandbox driver
+  acr verify                        Run built-in scheduler invariants, SQLite WAL, and AWS-LC Ed25519 self-checks
+  acr up [--config acr.toml]        Validate Solo config, probe host, and print recommended driver & startup summary
+  acr hub [--config <hub.toml>]     Start live Hub HTTP control plane, SQLite WAL store, and Forge poller
+  acr spoke [--config <spoke.toml>] Start live outbound-only Spoke worker daemon with local crash ledger
+  acr ctl <subcommand>              Operator control CLI (status, spoke ls|drain|undrain|evict, job cancel, enqueue)
+  acr pki <subcommand>              Cluster Ed25519 PKI & signed token CLI (init, issue-join-token, verify-token)
+  acr egress-fence --bridge <iface> Render fail-closed nftables CI egress isolation ruleset
+  acr --version                     Print version and toolchain info
+"""
+}
+
+priv fn run_doctor(as_json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let probe = acr_sandbox.probe_local_host()
+    let rec = acr_sandbox.select_driver_for_host(probe)
+    let caps = acr_sandbox.capabilities_for(rec)
+    if as_json {
+        let out = std.json.encode(probe)
+        std.sys.Stdio.write_out("$out\n")?
+        return 0
+    }
+    let os_name = match probe.host_os { .Darwin => "Darwin (macOS)", .Linux => "Linux" }
+    let arch_name = match probe.arch { .Aarch64 => "arm64", .X86_64 => "x86_64", .Any => "any" }
+    std.sys.Stdio.write_out("acr doctor ($ACR_VERSION)\n")?
+    std.sys.Stdio.write_out("  Host OS / Arch      : $os_name / $arch_name\n")?
+    std.sys.Stdio.write_out("  Linux /dev/kvm      : ${probe.has_kvm}\n")?
+    std.sys.Stdio.write_out("  Apple Virtualization: ${probe.has_apple_virtualization}\n")?
+    std.sys.Stdio.write_out(
+        "  Detected runtimes   : firecracker=${probe.has_firecracker} bloodvm=${probe.has_bloodvm} incus=${probe.has_incus_socket} nspawn=${probe.has_systemd_nspawn} docker=${probe.has_docker} podman=${probe.has_podman} openshell=${probe.has_openshell}\n",
+    )?
+    std.sys.Stdio.write_out("  Recommended driver  : ${caps.id} (${caps.summary})\n")?
+    std.sys.Stdio.write_out("  Untrusted fork safe : ${caps.untrusted_fork_safe}\n")?
+    0
+}
+
+priv fn run_verify() -> u8
+    needs { crypto.Crypto, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, sql.Error } {
+    // 1. Scheduler state-machine invariants
+    let cluster = acr_core.ClusterState.new()
+    let _ = cluster.register_or_update_spoke(acr_core.SpokeRecord {
+        spoke_id: "verify-linux-01",
+        host_os: .Linux,
+        arch: .X86_64,
+        driver_id: "firecracker",
+        supports_strict_vm: true,
+        labels: ["self-hosted", "linux", "x64"],
+        total: acr_core.Resources { cpu_milli: 4000, mem_mb: 8192, disk_mb: 50_000 },
+        free: acr_core.Resources { cpu_milli: 4000, mem_mb: 8192, disk_mb: 50_000 },
+        max_darwin_vms: 0,
+        online: true,
+        draining: false,
+        fenced: false,
+    })
+    let _ = cluster.enqueue_job(acr_core.JobRecord {
+        job_id: "verify-job-1",
+        forge_id: "github-verify",
+        repo_full_name: "example/repo",
+        required_os: .Linux,
+        required_arch: .X86_64,
+        required_labels: ["self-hosted", "linux"],
+        resources: acr_core.Resources { cpu_milli: 2000, mem_mb: 2048, disk_mb: 10_000 },
+        is_untrusted_fork: true,
+        base_branch: "main",
+        head_scope: "pr-1",
+        status: .Queued,
+        retry_count: 0,
+        max_retries: 1,
+    })
+    let _ = cluster.assign_one()
+    let _ = cluster.forge_jit_minted("verify-job-1", 1)
+    let _ = cluster.ack_lease_start("verify-job-1", "verify-linux-01", 1)
+    let _ = cluster.complete_job("verify-job-1", "verify-linux-01", 1)
+    let violations = cluster.check_invariants()
+    if !violations.is_empty() {
+        std.sys.Stdio.write_out("FAIL: invariant violation detected\n")?
+        return 1
+    }
+
+    // 2. Audited AWS-LC Ed25519 sign + verify + tamper-rejection self-check
+    let sk_res = try acr_crypto.SigningKey.generate(1u32)
+    let .Ok(sk) = move sk_res else {
+        std.sys.Stdio.write_out("FAIL: AWS-LC Ed25519 key generation failed\n")?
+        return 1
+    }
+    let vk = sk.verifying_key()
+    let ring = acr_crypto.KeyRing.new(vk)
+    let now_s = wall_clock_secs().to_i64()
+    let signed_res = issue_signed_join_token(sk, "verify-cluster", "verify-linux-01", now_s, 300u64)
+    let .Ok(signed_jt) = move signed_res else {
+        std.sys.Stdio.write_out("FAIL: AWS-LC Ed25519 join-token signing failed\n")?
+        return 1
+    }
+    let ver_res = try acr_crypto.verify_join_token(ring, signed_jt, "verify-cluster", now_s)
+    if ver_res.is_err() {
+        std.sys.Stdio.write_out("FAIL: AWS-LC Ed25519 join-token verification failed\n")?
+        return 1
+    }
+    let tampered = acr_crypto.SignedJoinToken {
+        claims: acr_crypto.JoinTokenClaimsV1 {
+            version: signed_jt.claims.version,
+            cluster_id: "tampered-cluster",
+            spoke_id: signed_jt.claims.spoke_id.clone(),
+            root_ca_fp: signed_jt.claims.root_ca_fp.clone(),
+            nonce: signed_jt.claims.nonce.clone(),
+            issued_at_s: signed_jt.claims.issued_at_s,
+            expires_at_s: signed_jt.claims.expires_at_s,
+            hub_key_id: signed_jt.claims.hub_key_id,
+        },
+        alg_id: signed_jt.alg_id.clone(),
+        signature_hex: signed_jt.signature_hex.clone(),
+    }
+    if (try acr_crypto.verify_join_token(ring, tampered, "tampered-cluster", now_s)).is_ok() {
+        std.sys.Stdio.write_out("FAIL: AWS-LC Ed25519 accepted tampered token\n")?
+        return 1
+    }
+
+    // 3. Embedded SQLite WAL persistence + crash recovery check
+    provide { sql.sqlite.Memory } {
+        acr_store.init_schema()?
+        let _ = acr_store.append_event(1, "VerifySelfCheck", "{}", 1)?
+        acr_store.save_cluster_snapshot(cluster)?
+        let recovered = acr_store.load_recovery_state()?
+        if !recovered.check_invariants().is_empty() {
+            std.sys.Stdio.write_out("FAIL: SQLite recovery invariant violation\n")?
+            return 1
+        }
+        let n = acr_store.count_events()?
+        std.sys.Stdio.write_out(
+            "OK: acr_core invariants verified (0 violations), acr_store bsqlite WAL ok ($n event), crypto.awslc Ed25519 sign+verify ok, tls.awslc linked\n",
+        )?
+    }
+    0
+}
+
+priv fn run_up(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out("USAGE:\n  acr up [--config <acr.toml>] [--dry-run]\n")?
+        return 0
+    }
+    let cfg = if find_flag_value(args, "--config") is .Some(path) {
+        acr_config.load_file(path) catch {
+            acr_config.ConfigError { message } => {
+                std.sys.Stdio.eprintln("config error: $message")
+                return 2
+            }
+        }
+    } else {
+        acr_config.AcrConfig.default_solo()
+    }
+    cfg.validate() catch {
+        acr_config.ConfigError { message } => {
+            std.sys.Stdio.eprintln("config validation error: $message")
+            return 2
+        }
+    }
+
+    let probe = acr_sandbox.probe_local_host()
+    let rec_kind = acr_sandbox.select_driver_for_host(probe)
+    let rec_caps = acr_sandbox.capabilities_for(rec_kind)
+    let resolved_driver = if cfg.sandbox.driver == "auto" {
+        rec_caps.id.clone()
+    } else {
+        cfg.sandbox.driver.clone()
+    }
+    let resolved_caps = match acr_sandbox.parse_driver_kind(resolved_driver) {
+        .Some(k) => acr_sandbox.capabilities_for(k)
+        .None => rec_caps.clone()
+    }
+
+    std.sys.Stdio.write_out(
+        "acr up (solo) initialized (cluster=${cfg.cluster_id}, node=${cfg.node_id}, driver=$resolved_driver, recommended=${rec_caps.id}, strict_vm=${resolved_caps.untrusted_fork_safe}, listen=${cfg.hub_listen}, db=${cfg.db_path})\n",
+    )?
+    if has_flag(args, "--dry-run") {
+        std.sys.Stdio.write_out(
+            "dry-run complete: config valid, fencing=${cfg.fencing.heartbeat_interval_secs}s/${cfg.fencing.hub_disconnect_timeout_secs}s/${cfg.fencing.spoke_self_fence_timeout_secs}s/${cfg.fencing.hub_force_reclaim_timeout_secs}s\n",
+        )?
+        return 0
+    }
+    std.sys.Stdio.write_out(
+        "solo startup summary: hub_url=${cfg.hub_url}, recommended_driver=${rec_caps.id} (${rec_caps.summary})\n",
+    )?
+    0
+}
+
+priv fn run_egress_fence(args: [str]) -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out(
+            "USAGE:\n  acr egress-fence --bridge <iface> [--allow <ip_or_cidr>]\n",
+        )?
+        return 0
+    }
+    let .Some(bridge_raw) = find_flag_value(args, "--bridge") else {
+        std.sys.Stdio.eprintln("acr egress-fence requires --bridge <iface>")
+        return 2
+    }
+    let bridge = bridge_raw.trim()
+    if bridge.is_empty() {
+        std.sys.Stdio.eprintln("--bridge must not be empty")
+        return 2
+    }
+    let allows = find_all_flag_values(args, "--allow")
+    let fence = acr_sandbox.EgressFence {
+        bridge_iface: bridge,
+        deny_rfc1918: true,
+        deny_tailscale_cgnat: true,
+        deny_cloud_metadata: true,
+        allow_endpoints: allows,
+    }
+    std.sys.Stdio.write_out(acr_sandbox.render_nftables_egress_fence(fence))?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.Client.Reactor(
+            http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true),
+        ),
+    } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.write_out(usage_text())?
+            return 0
+        }
+        let sub_args = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+        match args[0] {
+            "--version" | "-V" | "version" => {
+                std.sys.Stdio.write_out("acr $ACR_VERSION (Blood + AWS-LC)\n")?
+                0
+            }
+            "--help" | "-h" | "help" => {
+                std.sys.Stdio.write_out(usage_text())?
+                0
+            }
+            "doctor" => run_doctor(has_flag(sub_args.view_of(), "--json"))?
+            "verify" => run_verify()?
+            "up" => run_up(sub_args.view_of())?
+            "hub" => run_hub(sub_args.view_of())?
+            "spoke" => run_spoke(sub_args.view_of())?
+            "ctl" => run_ctl(sub_args.view_of())?
+            "pki" => run_pki(sub_args.view_of())?
+            "egress-fence" => run_egress_fence(sub_args.view_of())?
+            other => {
+                std.sys.Stdio.eprintln("unknown command '$other'\n${usage_text()}")
+                2
+            }
+        }
+    }
+}
