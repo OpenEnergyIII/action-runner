@@ -119,17 +119,88 @@ test "refuses untrusted fork PR on unaudited BloodVM or shared-kernel nspawn" {
 }
 
 test "renders fail-closed nftables egress fence blocking RFC1918 and metadata" {
-    let rules = render_nftables_egress_fence(EgressFence {
+    let base_fence = EgressFence {
         bridge_iface: "acrci0",
         deny_rfc1918: true,
         deny_tailscale_cgnat: true,
         deny_cloud_metadata: true,
         allow_endpoints: ["192.168.10.2"],
-    })
+    }
+    let rules = render_nftables_egress_fence(base_fence)
     assert rules.contains("192.168.10.2 accept")
     assert rules.contains("192.168.0.0/16 } drop")
     assert rules.contains("169.254.0.0/16 drop")
     assert rules.contains("100.64.0.0/10 drop")
+    assert !rules.contains("iifname \"acrci0\" drop\n")
+}
+
+test "renders proxy_only nftables egress fence allowing only host proxy and dropping public egress" {
+    let baseline = render_nftables_egress_fence(EgressFence {
+        bridge_iface: "acrci0",
+        deny_rfc1918: true,
+        deny_tailscale_cgnat: true,
+        deny_cloud_metadata: true,
+        allow_endpoints: ["169.254.1.1"],
+        proxy_only: false,
+        proxy_endpoint: "169.254.1.1:18080",
+    })
+    let legacy = render_nftables_egress_fence(sample_fence())
+    assert baseline == legacy
+
+    let proxy_port_rules = render_nftables_egress_fence(EgressFence {
+        bridge_iface: "acrci0",
+        deny_rfc1918: true,
+        deny_tailscale_cgnat: true,
+        deny_cloud_metadata: true,
+        allow_endpoints: [],
+        proxy_only: true,
+        proxy_endpoint: "169.254.1.1:18080",
+    })
+    let accept_idx = proxy_port_rules.find("iifname \"acrci0\" ip daddr 169.254.1.1 tcp dport 18080 accept")?
+    let meta_drop_idx = proxy_port_rules.find("iifname \"acrci0\" ip daddr 169.254.0.0/16 drop")?
+    let lateral_drop_idx = proxy_port_rules.find("iifname \"acrci0\" oifname \"acrci0\" drop")?
+    let final_drop_idx = proxy_port_rules.find("iifname \"acrci0\" drop\n")?
+    assert accept_idx < meta_drop_idx
+    assert lateral_drop_idx < final_drop_idx
+
+    let proxy_ip_only = render_nftables_egress_fence(EgressFence {
+        bridge_iface: "acrbr1",
+        deny_rfc1918: true,
+        deny_tailscale_cgnat: true,
+        deny_cloud_metadata: true,
+        allow_endpoints: [],
+        proxy_only: true,
+        proxy_endpoint: "10.0.0.1",
+    })
+    let ip_accept_idx = proxy_ip_only.find("iifname \"acrbr1\" ip daddr 10.0.0.1 accept")?
+    let rfc_drop_idx = proxy_ip_only.find("10.0.0.0/8")?
+    assert ip_accept_idx < rfc_drop_idx
+    assert proxy_ip_only.contains("iifname \"acrbr1\" drop\n")
+
+    let proxy_v6 = render_nftables_egress_fence(EgressFence {
+        bridge_iface: "acrbr6",
+        deny_rfc1918: true,
+        deny_tailscale_cgnat: true,
+        deny_cloud_metadata: true,
+        allow_endpoints: [],
+        proxy_only: true,
+        proxy_endpoint: "[fd00::1]:18080",
+    })
+    let v6_accept_idx = proxy_v6.find("iifname \"acrbr6\" ip6 daddr fd00::1 tcp dport 18080 accept")?
+    let v6_drop_idx = proxy_v6.find("fc00::/7 drop")?
+    assert v6_accept_idx < v6_drop_idx
+    assert proxy_v6.contains("iifname \"acrbr6\" drop\n")
+
+    let proxy_empty_ep = render_nftables_egress_fence(EgressFence {
+        bridge_iface: "acrci0",
+        deny_rfc1918: true,
+        deny_tailscale_cgnat: true,
+        deny_cloud_metadata: true,
+        allow_endpoints: [],
+        proxy_only: true,
+        proxy_endpoint: "",
+    })
+    assert proxy_empty_ep.contains("iifname \"acrci0\" drop\n")
 }
 
 test "FirecrackerDriver renders valid VM JSON and switches caps for bloodvm" {
@@ -392,7 +463,7 @@ test "OpenShellDriver builds policy-mediated sandbox create/delete commands and 
         "acr-agent-ci-g3",
         "/run/acr/openshell/acr-agent-ci-g3/policy.yaml",
         "/run/acr/openshell/acr-agent-ci-g3/jit.secret",
-    )
+    )?
     assert create_args[0] == "sandbox"
     assert create_args[1] == "create"
     assert contains_arg(create_args.view_of(), "--no-keep")
@@ -405,6 +476,150 @@ test "OpenShellDriver builds policy-mediated sandbox create/delete commands and 
     assert contains_arg(create_args.view_of(), "/run/acr/openshell/acr-agent-ci-g3/policy.yaml")
 
     assert OpenShellDriver.build_delete_args("acr-agent-ci-g3") == ["sandbox", "delete", "--force", "acr-agent-ci-g3"]
+}
+
+test "OpenShellDriver compiles strict AgentPolicy YAML, passes acr_ph_ placeholders, and refuses raw secrets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("acr-openshell-pol-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let pol = acr_policy.parse_policy_toml("""
+[policy]
+name = "ai-pr-agent"
+default_action = "deny"
+require_proxy_only_egress = true
+redact_response_secrets = true
+
+[[policy.egress]]
+id = "anthropic-messages"
+action = "allow"
+hosts = ["api.anthropic.com"]
+ports = [443]
+methods = ["POST"]
+path_prefixes = ["/v1/messages"]
+
+[[policy.secrets]]
+env_var = "ANTHROPIC_API_KEY"
+inject_header = "x-api-key"
+allowed_hosts = ["api.anthropic.com"]
+allowed_path_prefixes = ["/v1/messages"]
+
+[policy.filesystem]
+read_only_rootfs = true
+allow_read = ["/workspace", "/usr"]
+allow_write = ["/workspace", "/tmp"]
+deny_paths = ["/etc/shadow"]
+""") catch {
+            acr_policy.PolicyError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        let spec = sample_spec("agent-job-42", .Linux, true)
+        let compiled_yaml = render_openshell_policy_with_agent_policy(spec, pol)?
+        assert compiled_yaml.contains("apiVersion: openshell.io/v1alpha1")
+        assert compiled_yaml.contains("directNic: false")
+        assert compiled_yaml.contains("defaultAction: deny")
+        assert compiled_yaml.contains("id: \"anthropic-messages\"")
+        assert compiled_yaml.contains("placeholder: \"acr_ph_agent-job-42_g3_ANTHROPIC_API_KEY\"")
+        assert compiled_yaml.contains("\"/etc/shadow\"")
+
+        let log_file = tmp.join("openshell-calls.log")?
+        let mock_bin = tmp.join("mock-openshell.sh")?
+        let script = "#!/bin/sh\n"
+        script.push("printf '%s\\n' \"$$*\" >> \"$log_file\"\n")
+        script.push(r#"if [ "$2" = "inspect" ]; then printf 'running\n'; fi"#)
+        script.push("\nexit 0\n")
+        write_exec_script(mock_bin, script)?
+
+        let policy_dir = tmp.join("openshell-state")?
+        let ph_val = acr_policy.mint_placeholder(spec.job_id, spec.generation, "ANTHROPIC_API_KEY")
+        let drv = OpenShellDriver {
+            binary: mock_bin.clone(),
+            policy_dir: policy_dir.clone(),
+            base_policy_path: "",
+            agent_policy: .Some(pol.clone()),
+            placeholder_env: [
+                acr_policy.PlaceholderEnvVar {
+                    env_var: "ANTHROPIC_API_KEY",
+                    placeholder: ph_val.clone(),
+                },
+            ],
+        }
+
+        let handle = drv.create_and_start(spec)?
+        assert handle.instance_id == "acr-agent-job-42-g3"
+        let written_yaml = std.sys.Fs.read_text(handle.socket_path)?
+        assert written_yaml == compiled_yaml
+        let logged_cli = std.sys.Fs.read_text(log_file)?
+        assert logged_cli.contains("ANTHROPIC_API_KEY=$ph_val")
+        assert drv.status(handle)? == .Running
+        drv.destroy_fenced(handle)?
+
+        let leak_drv = OpenShellDriver {
+            binary: mock_bin.clone(),
+            policy_dir: policy_dir.clone(),
+            base_policy_path: "",
+            agent_policy: .Some(pol.clone()),
+            placeholder_env: [
+                acr_policy.PlaceholderEnvVar {
+                    env_var: "ANTHROPIC_API_KEY",
+                    placeholder: "sk-ant-raw-secret-must-never-leak",
+                },
+            ],
+        }
+        let leak_args_res = try leak_drv.build_create_args(
+            sample_spec("leak-job", .Linux, true),
+            "acr-leak-job-g3",
+            "/tmp/policy.yaml",
+            "/tmp/jit.secret",
+        )
+        assert leak_args_res.is_err()
+        if leak_args_res is .Err(err) {
+            assert !err.message.contains("sk-ant-raw-secret-must-never-leak")
+        }
+        let leak_launch_res = try leak_drv.create_and_start(sample_spec("leak-job", .Linux, true))
+        assert leak_launch_res.is_err()
+        assert !std.sys.Fs.exists(std.path.join(policy_dir, "acr-leak-job-g3"))?
+
+        let bare_prefix_drv = OpenShellDriver {
+            binary: mock_bin.clone(),
+            policy_dir: policy_dir.clone(),
+            base_policy_path: "",
+            agent_policy: .Some(pol.clone()),
+            placeholder_env: [
+                acr_policy.PlaceholderEnvVar {
+                    env_var: "GITHUB_TOKEN",
+                    placeholder: "acr_ph_",
+                },
+            ],
+        }
+        assert (try bare_prefix_drv.build_create_args(
+            sample_spec("bare-ph-job", .Linux, true),
+            "acr-bare-ph-job-g3",
+            "/tmp/policy.yaml",
+            "/tmp/jit.secret",
+        )).is_err()
+
+        let inj_spec = sample_spec("job\ndefaultAction: allow", .Linux, true)
+        assert (try render_openshell_policy_with_agent_policy(inj_spec, pol)).is_err()
+
+        let bad_pol = acr_policy.AgentPolicy {
+            name: "broken-allow-default",
+            default_action: .Allow,
+        }
+        let bad_pol_drv = OpenShellDriver {
+            binary: mock_bin,
+            policy_dir: policy_dir.clone(),
+            base_policy_path: "",
+            agent_policy: .Some(bad_pol),
+            placeholder_env: [],
+        }
+        let bad_pol_res = try bad_pol_drv.create_and_start(sample_spec("bad-pol-job", .Linux, true))
+        assert bad_pol_res.is_err()
+        assert !std.sys.Fs.exists(std.path.join(policy_dir, "acr-bad-pol-job-g3"))?
+    }
 }
 
 test "PluginDriver encodes all 6 JSON-RPC payloads and executes external plugin bridge" {

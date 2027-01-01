@@ -38,6 +38,27 @@
       "corpus": "tests/fuzz/corpus/json",
       "trials": 256,
       "timeout_secs": 30
+    },
+    {
+      "name": "agent_policy_toml_parser",
+      "description": "Fuzz AgentPolicy TOML parsing and fail-closed validation invariants (default_action deny, no wildcard secret hosts, CRLF/control rejection)",
+      "corpus": "tests/fuzz/corpus/policy",
+      "trials": 256,
+      "timeout_secs": 30
+    },
+    {
+      "name": "policy_url_and_mediation",
+      "description": "Fuzz L7 URL normalization, authority/traversal/IP-bypass rejection, placeholder exfiltration detection, and credential mediation rules",
+      "corpus": "tests/fuzz/corpus/policy",
+      "trials": 256,
+      "timeout_secs": 30
+    },
+    {
+      "name": "openshell_yaml_compiler",
+      "description": "Fuzz openshell.io/v1alpha1 YAML compilation for control-character/key injection and directNic=false defaultAction=deny preservation",
+      "corpus": "tests/fuzz/corpus/policy",
+      "trials": 256,
+      "timeout_secs": 30
     }
   ]
 }

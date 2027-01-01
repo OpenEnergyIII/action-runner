@@ -18,6 +18,7 @@
 | 07 | [SRS — Non-Functional Requirements](./07-srs-nfr.md) | `ACR-SRS-NFR-002` | Quantified SLAs (`<20 MB` Spoke RSS, `<30 MB` Hub RSS on `1c/1G` VM, `<150 ms` Firecracker boot, `<50 ms` APFS clone, `0` split-brain), portability (`linux-x64`, `linux-arm64`, `macos-arm64`), observability & testability. |
 | 08 | [Formal Verification Engine (`pkg/verify` + TLA+ Cross-Check)](./08-tla-formal-verification-engine.md) | `ACR-SRS-VER-002` | Native in-language model checking via Blood `pkg/verify` (`Spec.explore`, `Spec.liveness`, `Spec.conform`, `verify.property`, `std.tasks.Tasks.Deterministic`) eliminating spec-to-code drift, plus optional TLA+ cross-check. |
 | 09 | [Architecture Decision Log (`ADR-001`..`ADR-008`)](./09-open-questions.md) | `ACR-DEC-002` | Resolved foundational decisions (Blood vs Assembly, Day-1 TLS/musl spike findings, Mac mini + Linux driver pair, Virtax license boundary, OpenShell integration, IaC matrix) and remaining v0.2+ open questions. |
+| 10 | [SRS — AI-Agent Policy Mediation & OpenShell Layer](./10-srs-agent-policy-openshell.md) | `ACR-SRS-POL-002` | Two-mode AI-agent isolation (`packages/acr_policy` `caps: []` L7 secret mediation + live host proxy, `proxy_only` nftables egress fence, and first-class `OpenShellDriver` policy compilation) with formal TLA+/fuzz/sim/E2E proofs. |
 
 ---
 

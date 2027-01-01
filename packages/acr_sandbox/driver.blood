@@ -43,6 +43,8 @@ pub struct EgressFence {
     pub deny_tailscale_cgnat: bool,
     pub deny_cloud_metadata: bool,
     pub allow_endpoints: Vec<str>,
+    pub proxy_only: bool = false,
+    pub proxy_endpoint: str = "",
 }
 
 @derive(Show)

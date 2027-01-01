@@ -1,0 +1,36 @@
+[policy]
+name = "deny-override-agent-policy"
+default_action = "deny"
+require_proxy_only_egress = true
+redact_response_secrets = true
+
+[[policy.egress]]
+id = "github-repo-read"
+action = "allow"
+hosts = ["api.github.com"]
+ports = [443]
+methods = ["GET"]
+path_prefixes = ["/repos/example-org/example-repo/"]
+allow_private_destinations = false
+
+[[policy.egress]]
+id = "github-repo-secrets-deny"
+action = "deny"
+hosts = ["api.github.com"]
+ports = [443]
+methods = ["GET", "POST", "PUT", "DELETE"]
+path_prefixes = ["/repos/example-org/example-repo/actions/secrets"]
+allow_private_destinations = false
+
+[[policy.secrets]]
+env_var = "GITHUB_TOKEN"
+inject_header = "Authorization"
+inject_scheme = "Bearer "
+allowed_hosts = ["api.github.com"]
+allowed_path_prefixes = ["/repos/example-org/example-repo/"]
+
+[policy.filesystem]
+read_only_rootfs = true
+allow_read = ["/workspace", "/usr", "/lib", "/bin"]
+allow_write = ["/workspace", "/tmp"]
+deny_paths = ["/etc/shadow", "/root/.ssh", "/proc/kcore"]

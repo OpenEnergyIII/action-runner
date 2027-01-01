@@ -51,6 +51,16 @@ pub struct ForgeConfig {
 }
 
 @derive(Eq, Show)
+pub struct AgentPolicyConfig {
+    pub enabled: bool = false,
+    pub mode: str = "native_proxy",
+    pub policy_file: str = "",
+    pub proxy_listen: str = "127.0.0.1:18080",
+    pub openshell_binary: str = "openshell",
+    pub audit_log_path: str = "",
+}
+
+@derive(Eq, Show)
 pub struct AcrConfig {
     pub mode: NodeMode,
     pub cluster_id: str,
@@ -63,6 +73,7 @@ pub struct AcrConfig {
     pub fencing: FencingConfig,
     pub sandbox: SandboxConfig,
     pub forges: Vec<ForgeConfig>,
+    pub agent_policy: AgentPolicyConfig = AgentPolicyConfig {},
 }
 
 pub fn AcrConfig.default_solo() -> AcrConfig {
@@ -93,6 +104,7 @@ pub fn AcrConfig.default_solo() -> AcrConfig {
             egress_allow_endpoints: [],
         },
         forges: [],
+        agent_policy: AgentPolicyConfig {},
     }
 }
 
@@ -196,6 +208,24 @@ pub fn AcrConfig.validate(cfg: AcrConfig) fails { ConfigError } {
     if cfg.cluster_id.is_empty() || cfg.node_id.is_empty() {
         fail ConfigError { message: "node.cluster_id and node.node_id must be non-empty" }
     }
+    if cfg.agent_policy.enabled {
+        let ap = cfg.agent_policy
+        if ap.mode != "native_proxy" && ap.mode != "openshell" {
+            fail ConfigError {
+                message: "agent_policy.mode must be 'native_proxy' or 'openshell' (got '${ap.mode}')",
+            }
+        }
+        if ap.policy_file.trim().is_empty() {
+            fail ConfigError {
+                message: "agent_policy.policy_file must be non-empty when agent_policy.enabled is true",
+            }
+        }
+        if ap.mode == "native_proxy" && ap.proxy_listen.trim().is_empty() {
+            fail ConfigError {
+                message: "agent_policy.proxy_listen must be non-empty when agent_policy.mode is 'native_proxy'",
+            }
+        }
+    }
 }
 
 pub fn parse_toml(text: str) -> AcrConfig fails { ConfigError } {
@@ -213,6 +243,7 @@ pub fn parse_toml(text: str) -> AcrConfig fails { ConfigError } {
     let fence = get_table_entries(root_entries.view_of(), "fencing")
     let storage = get_table_entries(root_entries.view_of(), "storage")
     let sandbox = get_table_entries(root_entries.view_of(), "sandbox")
+    let agent_pol = get_table_entries(root_entries.view_of(), "agent_policy")
 
     cfg.mode = parse_mode(get_str(node.view_of(), "mode", "solo"))?
     cfg.cluster_id = get_str(node.view_of(), "cluster_id", cfg.cluster_id)
@@ -244,6 +275,15 @@ pub fn parse_toml(text: str) -> AcrConfig fails { ConfigError } {
         egress_allow_endpoints: get_str_list(sandbox.view_of(), "egress_allow_endpoints"),
     }
 
+    cfg.agent_policy = AgentPolicyConfig {
+        enabled: get_bool(agent_pol.view_of(), "enabled", false),
+        mode: get_str(agent_pol.view_of(), "mode", "native_proxy"),
+        policy_file: get_str(agent_pol.view_of(), "policy_file", ""),
+        proxy_listen: get_str(agent_pol.view_of(), "proxy_listen", "127.0.0.1:18080"),
+        openshell_binary: get_str(agent_pol.view_of(), "openshell_binary", "openshell"),
+        audit_log_path: get_str(agent_pol.view_of(), "audit_log_path", ""),
+    }
+
     if find_entry(root_entries.view_of(), "forges") is .Some(fv) {
         if fv is .Array { items } {
             for item in items {
@@ -270,4 +310,16 @@ pub fn load_file(path: str) -> AcrConfig needs { std.sys.Fs } fails { ConfigErro
         std.Malformed { .. } => fail ConfigError { message: "config file $path is not valid UTF-8" }
     }
     parse_toml(text)?
+}
+
+pub fn load_policy_file(path: str) -> acr_policy.AgentPolicy needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "failed to read policy file $path" }
+        std.Malformed { .. } => fail ConfigError { message: "policy file $path is not valid UTF-8" }
+    }
+    acr_policy.parse_policy_toml(text) catch {
+        acr_policy.PolicyError { message } => fail ConfigError {
+            message: "invalid agent policy file $path: $message",
+        }
+    }
 }

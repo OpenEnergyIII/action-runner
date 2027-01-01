@@ -1,0 +1,9 @@
+https://api.anthropic.com@evil.example/v1/messages
+https://api.github.com/repos/a/b/../secrets
+https://api.github.com/repos/example-org/example-repo/%2e%2e/secrets
+https://api.anthropic.com/v1/messages_evil
+http://169.254.169.254/latest/meta-data/
+http://100.64.0.1:8443/v2/ctl/status
+http://[::1]:8080/
+http://2130706433/
+https://api.anthropic.com/v1/messages%0d%0aX-Injected:%20true

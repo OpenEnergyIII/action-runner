@@ -5,6 +5,7 @@ Package {
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "acr_core" }
+        Dep { name: "acr_policy" }
         Dep { name: "acr_crypto", caps: [.Random] }
         Dep { name: "acr_store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

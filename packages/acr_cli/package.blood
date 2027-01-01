@@ -4,6 +4,7 @@ Package {
     src: "."
     deps: [
         Dep { name: "acr_core" }
+        Dep { name: "acr_policy" }
         Dep { name: "acr_crypto", caps: [.Random] }
         Dep { name: "acr_config", caps: [.Env, .Fs] }
         Dep { name: "acr_forge", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

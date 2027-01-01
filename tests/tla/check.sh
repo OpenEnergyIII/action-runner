@@ -97,6 +97,10 @@ run_ideal "pki_rotation" \
     "${SCRIPT_DIR}/pki_rotation/AcrPkiRotation.tla" \
     "${SCRIPT_DIR}/pki_rotation/ideal.cfg"
 
+run_ideal "agent_policy" \
+    "${SCRIPT_DIR}/agent_policy/AcrAgentPolicy.tla" \
+    "${SCRIPT_DIR}/agent_policy/ideal.cfg"
+
 echo ""
 echo "--- Planted-Defect Mutants (MUST FAIL: exit 12 on exact target invariant) ---"
 run_mutant "scheduler/skip-self-fence" \
@@ -128,6 +132,26 @@ run_mutant "pki_rotation/drop-old-key-early" \
     "${SCRIPT_DIR}/pki_rotation/AcrPkiRotation.tla" \
     "${SCRIPT_DIR}/pki_rotation/mutant-drop-old-key-early.cfg" \
     "ZeroDowntimeActiveTokensVerify"
+
+run_mutant "agent_policy/raw-secret-in-env" \
+    "${SCRIPT_DIR}/agent_policy/AcrAgentPolicy.tla" \
+    "${SCRIPT_DIR}/agent_policy/mutant-raw-secret-in-env.cfg" \
+    "SandboxNeverHoldsRawSecret"
+
+run_mutant "agent_policy/wildcard-secret-host" \
+    "${SCRIPT_DIR}/agent_policy/AcrAgentPolicy.tla" \
+    "${SCRIPT_DIR}/agent_policy/mutant-wildcard-secret-host.cfg" \
+    "NoSecretSentToUnauthorizedHost"
+
+run_mutant "agent_policy/skip-revocation-check" \
+    "${SCRIPT_DIR}/agent_policy/AcrAgentPolicy.tla" \
+    "${SCRIPT_DIR}/agent_policy/mutant-skip-revocation-check.cfg" \
+    "NoSecretLeakAfterLeaseRevocation"
+
+run_mutant "agent_policy/allow-direct-egress" \
+    "${SCRIPT_DIR}/agent_policy/AcrAgentPolicy.tla" \
+    "${SCRIPT_DIR}/agent_policy/mutant-allow-direct-egress.cfg" \
+    "DefaultDenyUnmatchedEgress"
 
 END_TS=$(date +%s)
 ELAPSED=$((END_TS - START_TS))
