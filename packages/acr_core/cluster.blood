@@ -1,6 +1,5 @@
 namespace acr_core
 
-/// Deterministic Sans-I/O cluster state machine owned by the single-writer HubReactor.
 pub struct ClusterState {
     pub spokes: Vec<SpokeRecord>,
     pub jobs: Vec<JobRecord>,
@@ -64,8 +63,6 @@ pub fn ClusterState.allocated_on_spoke(c: ClusterState, spoke_id: str) -> Resour
     used
 }
 
-/// Registers a new Spoke or safely updates an existing Spoke's capacity without overwriting
-/// active lease allocations (fixes v1 RegisterSpoke budget bug).
 pub fn ClusterState.register_or_update_spoke(
     mut c: ClusterState,
     move spoke: SpokeRecord,
@@ -120,7 +117,6 @@ pub fn ClusterState.register_or_update_spoke(
     }
 }
 
-/// Enqueues a new CI job idempotently (ignores duplicate job_id).
 pub fn ClusterState.enqueue_job(mut c: ClusterState, move job: JobRecord) -> bool {
     if find_job_idx(c.jobs.view_of(), job.job_id).is_some() {
         return false
@@ -144,7 +140,6 @@ pub fn ClusterState.enqueue_job(mut c: ClusterState, move job: JobRecord) -> boo
     true
 }
 
-/// Checks hard scheduling eligibility invariants for `(job_idx, spoke_idx)`.
 pub fn ClusterState.can_schedule(c: ClusterState, job_idx: u64, spoke_idx: u64) -> bool {
     let job = c.jobs[job_idx]
     let spoke = c.spokes[spoke_idx]
@@ -180,10 +175,6 @@ pub fn ClusterState.can_schedule(c: ClusterState, job_idx: u64, spoke_idx: u64) 
     true
 }
 
-/// Deterministic tie-breaker:
-/// 1. Prefer non-Darwin hosts for Linux jobs (preserve scarce Apple Silicon macOS slots).
-/// 2. Best-fit minimum remaining RAM after allocation.
-/// 3. Lexicographical `spoke_id` for 100% deterministic replayability.
 priv fn is_better_candidate(c: ClusterState, job_idx: u64, cand_idx: u64, best_idx: u64) -> bool {
     let req_os = c.jobs[job_idx].required_os
     let cand = c.spokes[cand_idx]
@@ -201,8 +192,6 @@ priv fn is_better_candidate(c: ClusterState, job_idx: u64, cand_idx: u64, best_i
     cand.spoke_id < best.spoke_id
 }
 
-/// Atomically schedules AT MOST ONE queued job onto its best-fit Spoke.
-/// Enters `LeasePhase.Minting` and emits `RequestForgeJit`.
 pub fn ClusterState.assign_one(mut c: ClusterState) -> Vec<SchedulerEffect> {
     for ji in 0..c.jobs.len() {
         if c.jobs[ji].status != .Queued {
@@ -257,7 +246,6 @@ pub fn ClusterState.assign_one(mut c: ClusterState) -> Vec<SchedulerEffect> {
     []
 }
 
-/// Transition `Minting -> PendingAck` once Forge returns ephemeral JIT credentials.
 pub fn ClusterState.forge_jit_minted(
     mut c: ClusterState,
     job_id: str,
@@ -301,7 +289,6 @@ priv fn remove_lease_and_refund(mut c: ClusterState, li: u64) {
     }
 }
 
-/// Clean rollback when Forge JIT minting fails prior to Spoke dispatch.
 pub fn ClusterState.forge_jit_mint_failed(
     mut c: ClusterState,
     job_id: str,
@@ -327,7 +314,6 @@ pub fn ClusterState.forge_jit_mint_failed(
     true
 }
 
-/// Transition `PendingAck -> Active` when Spoke confirms sandbox boot.
 pub fn ClusterState.ack_lease_start(
     mut c: ClusterState,
     job_id: str,
@@ -357,7 +343,6 @@ pub fn ClusterState.ack_lease_start(
     true
 }
 
-/// Clean rollback when Spoke fails pre-boot (image check or hypervisor error before launch).
 pub fn ClusterState.lease_boot_failed(
     mut c: ClusterState,
     job_id: str,
@@ -387,7 +372,6 @@ pub fn ClusterState.lease_boot_failed(
     true
 }
 
-/// Normal job completion after Spoke has destroyed the ephemeral sandbox.
 pub fn ClusterState.complete_job(
     mut c: ClusterState,
     job_id: str,
@@ -417,7 +401,6 @@ pub fn ClusterState.complete_job(
     true
 }
 
-/// Cancels a non-terminal job and transitions any active lease to `Reclaiming`.
 pub fn ClusterState.cancel_job(mut c: ClusterState, job_id: str) -> Vec<SchedulerEffect> {
     let ji_opt = find_job_idx(c.jobs.view_of(), job_id)
     let .Some(ji) = ji_opt else { return [] }
@@ -445,8 +428,6 @@ pub fn ClusterState.set_spoke_drain(mut c: ClusterState, spoke_id: str, draining
     true
 }
 
-/// Marks a Spoke offline on heartbeat timeout (15s) and fences all its leases to `Reclaiming`
-/// WITHOUT freeing budgets or re-queuing jobs yet.
 pub fn ClusterState.spoke_disconnect(mut c: ClusterState, spoke_id: str) -> bool {
     let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
     let .Some(si) = si_opt else { return false }
@@ -462,7 +443,6 @@ pub fn ClusterState.spoke_disconnect(mut c: ClusterState, spoke_id: str) -> bool
     true
 }
 
-/// Marks an offline Spoke as having passed the `T_spoke_self_fence` (30s) safety horizon.
 pub fn ClusterState.mark_spoke_fenced(mut c: ClusterState, spoke_id: str) -> bool {
     let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
     let .Some(si) = si_opt else { return false }
@@ -473,7 +453,6 @@ pub fn ClusterState.mark_spoke_fenced(mut c: ClusterState, spoke_id: str) -> boo
     true
 }
 
-/// Reconnects an offline Spoke and emits `SendTeardown` for all its `Reclaiming` leases.
 pub fn ClusterState.spoke_reconnect(mut c: ClusterState, spoke_id: str) -> Vec<SchedulerEffect> {
     let si_opt = find_spoke_idx(c.spokes.view_of(), spoke_id)
     let .Some(si) = si_opt else { return [] }
@@ -495,7 +474,6 @@ pub fn ClusterState.spoke_reconnect(mut c: ClusterState, spoke_id: str) -> Vec<S
     effects
 }
 
-/// Normal confirmed teardown from an online Spoke.
 pub fn ClusterState.reclaim_lease(
     mut c: ClusterState,
     job_id: str,
@@ -525,7 +503,6 @@ pub fn ClusterState.reclaim_lease(
     true
 }
 
-/// Force-reclaims a `Reclaiming` lease after `T_hub_force_reclaim` (45s) once `spoke.fenced == true`.
 pub fn ClusterState.force_reclaim_fenced_lease(
     mut c: ClusterState,
     job_id: str,
@@ -555,11 +532,9 @@ pub fn ClusterState.force_reclaim_fenced_lease(
     true
 }
 
-/// Checks all formal safety invariants on `ClusterState` in O(spokes + leases + jobs).
 pub fn ClusterState.check_invariants(c: ClusterState) -> Vec<InvariantViolation> {
     let out: Vec<InvariantViolation> = []
 
-    // 1. BudgetConservation & AppleDarwinSlaLimit per Spoke
     for si in 0..c.spokes.len() {
         let s = c.spokes[si]
         let used = c.allocated_on_spoke(s.spoke_id)
@@ -586,7 +561,6 @@ pub fn ClusterState.check_invariants(c: ClusterState) -> Vec<InvariantViolation>
         }
     }
 
-    // 2. AtMostOneLeasePerJob, UntrustedForkHardwareIsolation, NoActiveLeaseForTerminalJob
     for i in 0..c.leases.len() {
         let l = c.leases[i]
         for j in (i + 1)..c.leases.len() {

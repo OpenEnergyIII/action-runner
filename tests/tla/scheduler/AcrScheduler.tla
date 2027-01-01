@@ -1,21 +1,6 @@
 ---------------------------- MODULE AcrScheduler ----------------------------
 EXTENDS Naturals, FiniteSets
 
-\* Action-Runner (acr) Control-Plane Scheduler & Fencing Specification (v2)
-\*
-\* Models the Hub single-writer scheduling FSM alongside physical Spoke VMs:
-\*   - Lease phases: None -> Minting -> PendingAck -> Active -> Reclaiming -> None
-\*   - Separate Hub logical `leases` vs physical `physicalVms`
-\*   - Spoke disconnect, local self-fencing watchdog (`SpokeSelfFence`),
-\*     and Hub force-reclaim (`ForceReclaimFencedLease`)
-\*   - Apple <= 2 Darwin VM SLA cap (with surplus Linux ARM64 overflow on Darwin)
-\*   - Untrusted fork PR mandatory hardware VM isolation (`supports_strict_vm`)
-\*
-\* Planted-defect flags (all FALSE in ideal.cfg, selectively TRUE in mutants):
-\*   - AllowUnsafeReclaim : Hub force-reclaims without waiting for Spoke self-fence
-\*   - AllowThreeDarwin   : Hub permits up to 3 concurrent Darwin VMs on a Mac spoke
-\*   - AllowForkOnNonVm   : Hub schedules untrusted fork PRs onto non-VM OCI spokes
-
 CONSTANTS
     MaxGen,
     AllowUnsafeReclaim,
@@ -37,15 +22,15 @@ JobStates == {"Queued", "Leased", "Running", "Done", "Cancelled"}
 LeasePhases == {"None", "Minting", "PendingAck", "Active", "Reclaiming"}
 
 VARIABLES
-    jobState,       \* [Jobs -> JobStates]
-    leasePhase,     \* [Jobs -> LeasePhases]
-    leaseSpoke,     \* [Jobs -> Spokes \cup {"None"}]
-    leaseGen,       \* [Jobs -> 0..MaxGen]
-    physicalVms,    \* Subset of [job: Jobs, spoke: Spokes, gen: 1..MaxGen]
-    spokeOnline,    \* [Spokes -> BOOLEAN]
-    spokeFenced,    \* [Spokes -> BOOLEAN]
-    freeSlots,      \* [Spokes -> 0..3]
-    nextGen         \* 1..(MaxGen + 1)
+    jobState,
+    leasePhase,
+    leaseSpoke,
+    leaseGen,
+    physicalVms,
+    spokeOnline,
+    spokeFenced,
+    freeSlots,
+    nextGen
 
 vars == <<jobState, leasePhase, leaseSpoke, leaseGen, physicalVms,
           spokeOnline, spokeFenced, freeSlots, nextGen>>
@@ -89,7 +74,6 @@ Init ==
     /\ freeSlots = [s \in Spokes |-> SpokeCap(s)]
     /\ nextGen = 1
 
-\* 1. Hub assigns a queued job to an eligible Spoke in phase Minting.
 AssignJob(j, s) ==
     /\ CanAssign(j, s)
     /\ jobState' = [jobState EXCEPT ![j] = "Leased"]
@@ -100,7 +84,6 @@ AssignJob(j, s) ==
     /\ nextGen' = nextGen + 1
     /\ UNCHANGED <<physicalVms, spokeOnline, spokeFenced>>
 
-\* 2. Forge adapter mints single-use JIT config; lease moves to PendingAck.
 ForgeJitMinted(j) ==
     /\ leasePhase[j] = "Minting"
     /\ jobState[j] = "Leased"
@@ -110,7 +93,6 @@ ForgeJitMinted(j) ==
     /\ UNCHANGED <<jobState, leaseSpoke, leaseGen, physicalVms,
                    spokeOnline, spokeFenced, freeSlots, nextGen>>
 
-\* 3. Forge JIT minting fails; Hub atomically refunds capacity and re-queues job.
 ForgeJitMintFailed(j) ==
     /\ leasePhase[j] = "Minting"
     /\ leaseSpoke[j] # "None"
@@ -124,7 +106,6 @@ ForgeJitMintFailed(j) ==
                       ELSE jobState
     /\ UNCHANGED <<physicalVms, spokeOnline, spokeFenced, nextGen>>
 
-\* 4. Spoke boots sandbox and acknowledges start; physical VM starts running.
 AckLeaseStart(j) ==
     /\ leasePhase[j] = "PendingAck"
     /\ jobState[j] = "Leased"
@@ -138,7 +119,6 @@ AckLeaseStart(j) ==
        /\ physicalVms' = physicalVms \cup {[job |-> j, spoke |-> s, gen |-> g]}
     /\ UNCHANGED <<leaseSpoke, leaseGen, spokeOnline, spokeFenced, freeSlots, nextGen>>
 
-\* 5. Spoke fails to boot sandbox before starting; Hub refunds capacity and re-queues.
 LeaseBootFailed(j) ==
     /\ leasePhase[j] = "PendingAck"
     /\ leaseSpoke[j] # "None"
@@ -153,7 +133,6 @@ LeaseBootFailed(j) ==
                       ELSE jobState
     /\ UNCHANGED <<physicalVms, spokeOnline, spokeFenced, nextGen>>
 
-\* 6. Running job finishes cleanly; sandbox is destroyed and capacity returned.
 CompleteJob(j) ==
     /\ leasePhase[j] = "Active"
     /\ jobState[j] = "Running"
@@ -170,7 +149,6 @@ CompleteJob(j) ==
        /\ jobState' = [jobState EXCEPT ![j] = "Done"]
     /\ UNCHANGED <<spokeOnline, spokeFenced, nextGen>>
 
-\* 7. Forge cancels a queued/leased/running job; any active lease moves to Reclaiming.
 CancelJob(j) ==
     /\ jobState[j] \in {"Queued", "Leased", "Running"}
     /\ jobState' = [jobState EXCEPT ![j] = "Cancelled"]
@@ -180,7 +158,6 @@ CancelJob(j) ==
     /\ UNCHANGED <<leaseSpoke, leaseGen, physicalVms,
                    spokeOnline, spokeFenced, freeSlots, nextGen>>
 
-\* 8. Spoke misses Hub heartbeats (15s); Hub marks Spoke offline and moves its leases to Reclaiming.
 SpokeDisconnect(s) ==
     /\ spokeOnline[s]
     /\ spokeOnline' = [spokeOnline EXCEPT ![s] = FALSE]
@@ -191,7 +168,6 @@ SpokeDisconnect(s) ==
     /\ UNCHANGED <<jobState, leaseSpoke, leaseGen, physicalVms,
                    spokeFenced, freeSlots, nextGen>>
 
-\* 9. Spoke local watchdog (30s) fires: kills ALL local physical VMs and marks itself fenced.
 SpokeSelfFence(s) ==
     /\ ~spokeOnline[s]
     /\ ~spokeFenced[s]
@@ -200,7 +176,6 @@ SpokeSelfFence(s) ==
     /\ UNCHANGED <<jobState, leasePhase, leaseSpoke, leaseGen,
                    spokeOnline, freeSlots, nextGen>>
 
-\* 10. Spoke reconnects to Hub and clears fenced marker.
 SpokeReconnect(s) ==
     /\ ~spokeOnline[s]
     /\ spokeOnline' = [spokeOnline EXCEPT ![s] = TRUE]
@@ -208,7 +183,6 @@ SpokeReconnect(s) ==
     /\ UNCHANGED <<jobState, leasePhase, leaseSpoke, leaseGen,
                    physicalVms, freeSlots, nextGen>>
 
-\* 11. Online Spoke executes fenced teardown and confirms lease reclamation.
 ReclaimLeaseOnline(j) ==
     /\ leasePhase[j] = "Reclaiming"
     /\ leaseSpoke[j] # "None"
@@ -225,9 +199,7 @@ ReclaimLeaseOnline(j) ==
                       ELSE jobState
     /\ UNCHANGED <<spokeOnline, spokeFenced, nextGen>>
 
-\* 12. Hub force-reclaims a lease on an offline Spoke (45s horizon).
-\*     In ideal mode, MUST wait until Spoke has passed its 30s self-fence horizon (`spokeFenced[s]`).
-\*     When AllowUnsafeReclaim = TRUE (planted defect), Hub skips the self-fence check!
+\* Timing contract: T_hub_force_reclaim > T_spoke_self_fence ensures spokeFenced[s] holds before reclaim.
 ForceReclaimFencedLease(j) ==
     /\ leasePhase[j] = "Reclaiming"
     /\ leaseSpoke[j] # "None"
@@ -260,10 +232,6 @@ Next ==
          \/ SpokeReconnect(s)
 
 Spec == Init /\ [][Next]_vars
-
-\* ============================================================================
-\* SAFETY INVARIANTS
-\* ============================================================================
 
 TypeOK ==
     /\ jobState \in [Jobs -> JobStates]

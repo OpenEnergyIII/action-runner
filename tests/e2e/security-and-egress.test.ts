@@ -65,7 +65,6 @@ describe("Outside-In Security & Configuration Boundary E2E", () => {
     );
     expect(enrolledSt.spokes[0]?.supports_strict_vm).toBe(false);
 
-    // Enqueue an untrusted external fork PR job (`--fork`)
     const enqRes = await runAcr([
       "ctl",
       "--hub",
@@ -81,7 +80,6 @@ describe("Outside-In Security & Configuration Boundary E2E", () => {
     ]);
     expect(enqRes.exitCode).toBe(0);
 
-    // Allow multiple heartbeat cycles — non-VM Spoke MUST NEVER be leased the untrusted fork PR
     await Bun.sleep(280);
     const queuedSt = await ctlStatus(hub.hubUrl);
     expect(queuedSt.jobs_queued).toBe(1);
@@ -90,7 +88,6 @@ describe("Outside-In Security & Configuration Boundary E2E", () => {
     expect(queuedSt.leases_active).toBe(0);
     expect(fs.existsSync(nonVmMarker)).toBe(false);
 
-    // Enroll a strict-VM Spoke (`--strict-vm true --once`) and verify immediate execution
     const strictVmMarker = path.join(tmp, "strictvm-executed.txt");
     const strictRunnerCmd = `printf '%s|%s|' "$ACR_JOB_ID" "$ACR_STRICT_VM" > "${strictVmMarker}" && cat "$ACR_JIT_FILE" >> "${strictVmMarker}"`;
 

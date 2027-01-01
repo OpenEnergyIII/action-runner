@@ -1,4 +1,3 @@
-# Fast multi-arch release packaging image using native-built CI artifacts (zero QEMU compile overhead)
 FROM gcr.io/distroless/cc-debian13:nonroot
 
 ARG TARGETARCH

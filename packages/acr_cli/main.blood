@@ -47,7 +47,7 @@ priv fn run_doctor(as_json: bool) -> u8
 priv fn run_verify() -> u8
     needs { crypto.Crypto, std.sys.Stdio, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, sql.Error } {
-    // 1. Scheduler state-machine invariants
+
     let cluster = acr_core.ClusterState.new()
     let _ = cluster.register_or_update_spoke(acr_core.SpokeRecord {
         spoke_id: "verify-linux-01",
@@ -88,7 +88,6 @@ priv fn run_verify() -> u8
         return 1
     }
 
-    // 2. Audited AWS-LC Ed25519 sign + verify + tamper-rejection self-check
     let sk_res = try acr_crypto.SigningKey.generate(1u32)
     let .Ok(sk) = move sk_res else {
         std.sys.Stdio.write_out("FAIL: AWS-LC Ed25519 key generation failed\n")?
@@ -126,7 +125,6 @@ priv fn run_verify() -> u8
         return 1
     }
 
-    // 3. Embedded SQLite WAL persistence + crash recovery check
     provide { sql.sqlite.Memory } {
         acr_store.init_schema()?
         let _ = acr_store.append_event(1, "VerifySelfCheck", "{}", 1)?
@@ -227,6 +225,7 @@ priv fn run_egress_fence(args: [str]) -> u8
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
+    // Root binary must provide audited AWS-LC; crypto.Unaudited is strictly forbidden outside tests.
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,

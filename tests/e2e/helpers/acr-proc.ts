@@ -137,9 +137,6 @@ const trackedTempDirs: string[] = [];
 const trackedProcesses: TrackedProcess[] = [];
 const trackedCleanupCallbacks: Array<() => Promise<void> | void> = [];
 
-/**
- * Resolves the compiled `acr` binary from `ACR_BIN` or defaults to `<repo>/.build/acr`.
- */
 export function resolveAcrBin(): string {
   const configured = process.env.ACR_BIN?.trim();
   const binPath = configured
@@ -154,33 +151,23 @@ export function resolveAcrBin(): string {
   return binPath;
 }
 
-/**
- * Creates and registers an isolated temporary directory that is automatically deleted by `cleanupE2e()`.
- */
 export function createTempDir(prefix = "acr-e2e-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   trackedTempDirs.push(dir);
   return dir;
 }
 
-/**
- * Registers an arbitrary teardown callback (e.g. stopping a mock HTTP server) for `cleanupE2e()`.
- */
 export function onE2eCleanup(fn: () => Promise<void> | void): void {
   trackedCleanupCallbacks.push(fn);
 }
 
-/**
- * Terminates all tracked background `acr` processes, runs cleanup hooks, and deletes all temporary directories.
- * Call inside `afterEach(...)` in every E2E test file.
- */
 export async function cleanupE2e(): Promise<void> {
   const procs = trackedProcesses.splice(0, trackedProcesses.length).reverse();
   for (const p of procs) {
     try {
       await p.stop();
     } catch {
-      // Best-effort cleanup
+
     }
   }
 
@@ -191,7 +178,7 @@ export async function cleanupE2e(): Promise<void> {
     try {
       await cb();
     } catch {
-      // Best-effort cleanup
+
     }
   }
 
@@ -200,7 +187,7 @@ export async function cleanupE2e(): Promise<void> {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
-      // Best-effort cleanup
+
     }
   }
 }
@@ -246,7 +233,7 @@ function attachStreamCollector(
       }
       buffer += decoder.decode();
     } catch {
-      // Stream closed when process exited or was killed
+
     }
   })();
   return { getText: () => buffer, done };
@@ -268,7 +255,7 @@ async function terminateSubprocess(
       proc.kill("SIGTERM");
     }
   } catch {
-    // Process may have exited concurrently
+
   }
 
   if (!forceSigkill) {
@@ -282,16 +269,13 @@ async function terminateSubprocess(
     try {
       proc.kill(9);
     } catch {
-      // Ignore if already dead
+
     }
   }
 
   return await proc.exited;
 }
 
-/**
- * Runs a single `acr` CLI invocation to completion and captures `{ exitCode, stdout, stderr }`.
- */
 export async function runAcr(
   args: string[],
   opts: RunAcrOptions = {},
@@ -317,7 +301,7 @@ export async function runAcr(
     try {
       proc.kill(9);
     } catch {
-      // Ignore
+
     }
   }, timeoutMs);
 
@@ -342,9 +326,6 @@ export async function runAcr(
   };
 }
 
-/**
- * Initializes a cluster Ed25519 PKI directory via the real `acr pki init` command.
- */
 export async function initClusterPki(baseDir?: string): Promise<PkiBundle> {
   const root = baseDir ?? createTempDir("acr-pki-");
   const pkiDir = path.join(root, "pki");
@@ -361,9 +342,6 @@ export async function initClusterPki(baseDir?: string): Promise<PkiBundle> {
   };
 }
 
-/**
- * Issues a signed Spoke join token JSON via the real `acr pki issue-join-token` command.
- */
 export async function issueJoinToken(opts: {
   hubKeyPath: string;
   clusterId: string;
@@ -392,10 +370,6 @@ export async function issueJoinToken(opts: {
   return res.stdout.trim();
 }
 
-/**
- * Starts a background `acr hub` daemon, waits for its bound `http://host:port` banner
- * and `/healthz` readiness probe, and tracks it for automatic teardown.
- */
 export async function startAcrHub(
   opts: StartHubOptions = {},
 ): Promise<RunningHub> {
@@ -486,7 +460,6 @@ export async function startAcrHub(
     );
   }
 
-  // Confirm HTTP listener accepts /healthz requests before returning
   while (Date.now() < deadline) {
     try {
       const resp = await fetch(`${hubUrl}/healthz`);
@@ -494,7 +467,7 @@ export async function startAcrHub(
         break;
       }
     } catch {
-      // Retry briefly until listener loop enters accept
+
     }
     await Bun.sleep(15);
   }
@@ -513,9 +486,6 @@ export async function startAcrHub(
   };
 }
 
-/**
- * Starts a background `acr spoke` worker daemon and optionally waits until enrollment succeeds.
- */
 export async function startAcrSpoke(
   opts: StartSpokeOptions,
 ): Promise<RunningSpoke> {
@@ -526,7 +496,6 @@ export async function startAcrSpoke(
   const pollMs = opts.pollMs ?? 40;
   const driver = opts.driver ?? "exec_sandbox";
 
-  // Persist inline JSON tokens to a 0600 file inside spokeTemp cleanly
   let joinTokenArg = opts.joinToken;
   if (opts.joinToken.trim().startsWith("{")) {
     const tokenFile = path.join(spokeTemp, "join-token.json");
@@ -663,9 +632,6 @@ export async function startAcrSpoke(
   };
 }
 
-/**
- * Queries `acr ctl --hub <hubUrl> --json status` via the real `acr` binary and parses its JSON response.
- */
 export async function ctlStatus(hubUrl: string): Promise<ClusterStatusSnapshot> {
   const res = await runAcr(["ctl", "--hub", hubUrl, "--json", "status"]);
   if (res.exitCode !== 0) {
@@ -676,9 +642,6 @@ export async function ctlStatus(hubUrl: string): Promise<ClusterStatusSnapshot> 
   return JSON.parse(res.stdout) as ClusterStatusSnapshot;
 }
 
-/**
- * Polls `ctlStatus(hubUrl)` until `predicate(status)` returns true or `timeoutMs` expires.
- */
 export async function waitForStatus(
   hubUrl: string,
   predicate: (status: ClusterStatusSnapshot) => boolean,

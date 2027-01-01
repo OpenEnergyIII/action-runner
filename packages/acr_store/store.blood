@@ -1,7 +1,5 @@
 namespace acr_store
 
-/// Initializes the embedded SQLite schema for event-sourced Hub state recovery,
-/// Spoke crash ledger orphan sweeping, and audit logging.
 pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
 CREATE TABLE IF NOT EXISTS spokes (
@@ -88,7 +86,6 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 """)?
 }
 
-/// Appends a deterministic FSM event to the durable WAL table before emitting side-effects.
 pub fn append_event(
     logical_tick: i64,
     event_kind: str,
@@ -174,7 +171,6 @@ priv fn phase_to_str(ph: acr_core.LeasePhase) -> str {
     }
 }
 
-/// Persists a Spoke registration/update record into the materialized spokes table.
 pub fn upsert_spoke(s: acr_core.SpokeRecord) -> i64 needs { sql.Db } fails { sql.Error } {
     let labels_json = std.json.encode(s.labels)
     sql.exec(
@@ -221,7 +217,6 @@ ON CONFLICT(spoke_id) DO UPDATE SET
     )?
 }
 
-/// Persists the complete materialized `ClusterState` durably (WAL-before-effect checkpoint).
 pub fn save_cluster_snapshot(c: acr_core.ClusterState) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("DELETE FROM leases", [])?
     let _ = sql.exec("DELETE FROM jobs", [])?
@@ -350,9 +345,6 @@ priv struct MetaRow {
     v: str,
 }
 
-/// Zero-split-brain Hub crash recovery:
-/// Reloads persisted Spokes, Jobs, Leases, and `next_generation`, marks all Spokes offline
-/// and all previously live Leases `Reclaiming` until reconnecting Spokes reconcile.
 pub fn load_recovery_state() -> acr_core.ClusterState needs { sql.Db } fails { sql.Error } {
     let c = acr_core.ClusterState.new()
     let meta = sql.query_as<MetaRow>("SELECT v FROM hub_meta WHERE k = 'next_generation'", [])?
@@ -398,7 +390,7 @@ FROM spokes ORDER BY spoke_id ASC
                 disk_mb: r.free_disk_mb.to_u64(),
             },
             max_darwin_vms: r.max_darwin_vms.to_u64(),
-            // Crash-recovery safety rule: all recovered Spokes start offline until re-attested!
+            // Zero-split-brain recovery: boot all spokes offline until they re-attest live leases.
             online: false,
             draining: r.draining != 0,
             fenced: r.fenced != 0,
@@ -452,7 +444,7 @@ FROM leases ORDER BY generation ASC
         let read_ns = std.json.decode<Vec<str>>(r.cache_read_ns_json) catch {
             std.json.Bad { .. } => []
         }
-        // Zero-split-brain rule: every recovered lease transitions to `Reclaiming`!
+
         let _ = r.phase
         c.leases.push(acr_core.LeaseRecord {
             job_id: r.job_id.clone(),
@@ -476,7 +468,6 @@ FROM leases ORDER BY generation ASC
     c
 }
 
-/// Spoke local crash-ledger entry written durably BEFORE booting any sandbox.
 @derive(Eq, Show, sql.Row)
 pub struct LedgerEntry {
     pub job_id: str,

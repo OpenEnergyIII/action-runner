@@ -43,7 +43,6 @@ test "sqlite schema initializes, checkpoints, and recovers Hub leases in Reclaim
         save_cluster_snapshot(c)?
         assert count_spokes()? == 1
 
-        // Simulate Hub SIGKILL + fresh restart recovery from SQLite WAL:
         let recovered = load_recovery_state()?
         assert recovered.next_generation == 2
         assert recovered.spokes.len() == 1

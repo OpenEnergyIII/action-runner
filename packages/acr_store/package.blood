@@ -1,4 +1,3 @@
-/// Event-sourced embedded SQLite WAL state store (`bsqlite` + `sql.sqlite`).
 Package {
     name: "acr_store"
     src: "."

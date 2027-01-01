@@ -176,8 +176,7 @@ priv fn parse_network_preset(s: str) -> NetworkPreset fails { ConfigError } {
     }
 }
 
-/// Validates critical runtime invariants (including the mathematical fencing inequality
-/// and Cloudflare Tunnel heartbeat constraint `< 100s`).
+// Fencing safety contract: spoke must self-fence strictly before hub force-reclaims; Cloudflare Tunnel idles at 100s.
 pub fn AcrConfig.validate(cfg: AcrConfig) fails { ConfigError } {
     let f = cfg.fencing
     if !(f.heartbeat_interval_secs > 0
@@ -199,7 +198,6 @@ pub fn AcrConfig.validate(cfg: AcrConfig) fails { ConfigError } {
     }
 }
 
-/// Parses and validates a canonical `acr.toml` document.
 pub fn parse_toml(text: str) -> AcrConfig fails { ConfigError } {
     let doc = toml.parse(text) catch {
         toml.Error { .. } => fail ConfigError { message: "failed to parse TOML syntax" }

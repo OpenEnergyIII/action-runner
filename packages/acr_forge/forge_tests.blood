@@ -40,7 +40,7 @@ test "acquire_session posts ownerName and redacts message queue token" {
         assert sess.session_id == "8f3b2c1a-4d5e-4f6a-9b7c-1d2e3f4a5b6c"
         assert sess.message_queue_url == "https://pipelines.example.invalid/scaleset/101/messages"
         assert sess.message_queue_token.eq_str("SYNTHETIC_QUEUE_ACCESS_TOKEN_NOT_A_REAL_SECRET")
-        // std.Show on Redacted<str> must never leak the queue bearer token.
+
         assert "${sess.message_queue_token}" == "<REDACTED>"
 
         let recorded = http.ClientStubCtrl.requests()
@@ -137,7 +137,6 @@ test "poll_messages parses trusted push, untrusted fork PR, macOS arm64, and emp
         let .Ok(events) = move res else { return }
         assert events.len() == 4
 
-        // 1. Trusted push on main
         assert events[0].message_id == 1001
         assert events[0].kind == .JobQueued
         assert events[0].external_job_id == "job-trusted-main-linux-01"
@@ -146,8 +145,6 @@ test "poll_messages parses trusted push, untrusted fork PR, macOS arm64, and emp
         assert events[0].head_scope == "main"
         assert !events[0].is_untrusted_fork
 
-        // 2. Cross-repo PR (headRepository != baseRepository) MUST be flagged untrusted fork
-        // even if isForkPullRequest was false in the payload!
         assert events[1].message_id == 1002
         assert events[1].kind == .JobQueued
         assert events[1].external_job_id == "job-untrusted-fork-pr-42"
@@ -155,19 +152,16 @@ test "poll_messages parses trusted push, untrusted fork PR, macOS arm64, and emp
         assert events[1].head_scope == "pr-42"
         assert events[1].is_untrusted_fork
 
-        // 3. Trusted macOS arm64 release build
         assert events[2].message_id == 1003
         assert events[2].external_job_id == "job-trusted-main-macos-01"
         assert !events[2].is_untrusted_fork
         assert events[2].labels.contains("macos")
         assert events[2].labels.contains("arm64")
 
-        // 4. Stringified body + result=="canceled" maps cleanly to .JobCancelled
         assert events[3].message_id == 1004
         assert events[3].kind == .JobCancelled
         assert events[3].external_job_id == "job-cancelled-99"
 
-        // 5. Long-poll timeout 202 Accepted returns empty list without error
         let empty_res = try poll_messages(sess, 1004, 25_000)
         assert empty_res.is_ok()
         let .Ok(empty_events) = move empty_res else { return }
@@ -313,7 +307,7 @@ test "http 502 bad gateway surfaces ForgeError status 502 across all operations"
 }
 
 test "map_event_to_job maps OS, arch, size profiles, fork isolation, and branch scopes" {
-    // 1. Default profile (2c / 4G / 20G, Linux, Any)
+
     let default_ev = ForgeJobEvent {
         message_id: 1,
         kind: .JobQueued,
@@ -331,7 +325,6 @@ test "map_event_to_job maps OS, arch, size profiles, fork isolation, and branch 
     assert j_def.required_labels == ["self-hosted"]
     assert !j_def.is_untrusted_fork
 
-    // 2. size:small + macos + arm64 -> Darwin / Aarch64 / 2c 2G 10G
     let small_mac = ForgeJobEvent {
         message_id: 2,
         kind: .JobQueued,
@@ -350,7 +343,6 @@ test "map_event_to_job maps OS, arch, size profiles, fork isolation, and branch 
     assert j_small.base_branch == "release"
     assert j_small.head_scope == "feat/ui"
 
-    // 3. size:medium + darwin + aarch64 -> Darwin / Aarch64 / 4c 8G 30G
     let med_darwin = ForgeJobEvent {
         message_id: 3,
         kind: .JobQueued,
@@ -366,7 +358,6 @@ test "map_event_to_job maps OS, arch, size profiles, fork isolation, and branch 
     assert j_med.required_arch == .Aarch64
     assert j_med.resources == acr_core.Resources { cpu_milli: 4000, mem_mb: 8192, disk_mb: 30_000 }
 
-    // 4. size:large + x86_64 + fork label -> Linux / X86_64 / 8c 16G 60G + untrusted fork
     let large_fork = ForgeJobEvent {
         message_id: 4,
         kind: .JobQueued,
@@ -387,7 +378,6 @@ test "map_event_to_job maps OS, arch, size profiles, fork isolation, and branch 
     assert !j_large.required_labels.contains("size:large")
     assert !j_large.required_labels.contains("fork")
 
-    // 5. x64 alias + explicit is_untrusted_fork integrates directly with acr_core.ClusterState
     let x64_fork = ForgeJobEvent {
         message_id: 5,
         kind: .JobQueued,
@@ -492,7 +482,7 @@ test "forgejo registration builder and fetch_forgejo_tasks map tasks to ForgeJob
 }
 
 test "scaleset and forgejo parsers handle single messages, V2 batch wrappers, and malformed JSON safely" {
-    // 1. Single message object (matches fuzz corpus 02-scaleset-job.json)
+
     let single_msg = """
 {
   "messageId": 42,
@@ -517,7 +507,6 @@ test "scaleset and forgejo parsers handle single messages, V2 batch wrappers, an
     assert ev_single[0].head_scope == "pr-7"
     assert ev_single[0].is_untrusted_fork
 
-    // 2. V2 RunnerScaleSetJobMessages batch + RunnerScaleSetStatistic skip
     let batch_msg = """
 [
   {
@@ -554,7 +543,6 @@ test "scaleset and forgejo parsers handle single messages, V2 batch wrappers, an
     assert ev_batch[0].head_scope == "feat/v2"
     assert ev_batch[1].kind == .JobCompleted
 
-    // 3. Malformed / truncated inputs fail cleanly with ForgeError without trapping
     let malformed = "{\"a\":{\"b\":{\"c\":[1,true,null,\"x\"]}},\"unclosed\":"
     assert (try parse_scaleset_messages(malformed)).is_err()
     assert (try parse_scaleset_session(malformed)).is_err()
@@ -562,4 +550,3 @@ test "scaleset and forgejo parsers handle single messages, V2 batch wrappers, an
     assert (try parse_forgejo_tasks(malformed)).is_err()
     assert (try parse_jit_config("{\"runner\":{\"id\":1,\"name\":\"r1\"}}", "r1")).is_err()
 }
-

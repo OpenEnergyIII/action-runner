@@ -1,4 +1,3 @@
-/// Shrinking property-based fuzzing suite and seed corpus replay matching `tests/fuzz/targets.json`.
 Package {
     name: "acr_fuzz"
     src: "."

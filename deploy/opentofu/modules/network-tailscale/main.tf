@@ -1,4 +1,3 @@
-# OpenTofu / Terraform module: Tailscale enrollment keys for `acr hub` and N home Spokes
 terraform {
   required_version = ">= 1.6.0"
   required_providers {

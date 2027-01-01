@@ -1,8 +1,7 @@
-/// Pure Sans-I/O deterministic scheduler, fencing state machine, and cache policy engine.
-/// `caps: []` guarantees at compile time that zero I/O, clocks, randomness, or FFI exist here.
 Package {
     name: "acr_core"
     src: "."
+    // Compile-time purity gate: caps: [] forbids all I/O, clock, and RNG so core stays deterministic for TLA+ and sim.
     caps: []
     test_caps: []
     test_deps: [

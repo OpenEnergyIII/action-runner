@@ -1,8 +1,5 @@
 namespace acr_sandbox
 
-/// Renders a fail-closed Linux `nftables` egress isolation ruleset for a Spoke CI bridge/netns.
-/// Hard-drops home LAN (RFC1918), Tailscale/CGNAT (100.64.0.0/10), cloud metadata (169.254.169.254),
-/// and IPv6 ULA while explicitly allowing operator-approved cache/registry proxy endpoints first.
 pub fn render_nftables_egress_fence(fence: EgressFence) -> str {
     let out = "# Managed by action-runner (acr) — Fail-Closed Ephemeral CI Egress Fence\n"
     out.push("table inet acr_egress {\n")
@@ -30,7 +27,6 @@ pub fn render_nftables_egress_fence(fence: EgressFence) -> str {
     out
 }
 
-/// Validates whether a configured driver is legally allowed to run a given `SandboxSpec`.
 pub fn validate_driver_for_spec(caps: DriverCapabilities, spec: SandboxSpec) fails { SandboxError } {
     if spec.strict_vm_isolation && !caps.untrusted_fork_safe {
         fail SandboxError {
@@ -46,7 +42,6 @@ pub fn validate_driver_for_spec(caps: DriverCapabilities, spec: SandboxSpec) fai
     }
 }
 
-/// Probes the current local host to detect OS, CPU arch, and installed sandbox runtimes.
 priv fn check_bin_exists(cmd: str) -> bool needs { std.sys.Process } {
     let c = std.sys.command("sh")
     c.args.push("-c")

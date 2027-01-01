@@ -78,7 +78,6 @@ test "signing key generation, deterministic seed, and redacted show" {
         assert gen.pubkey_fp_hex.len() == 64
         assert gen.pubkey_hex != sk1.pubkey_hex
 
-        // Redacted seed must never appear in Show output.
         let rendered = std.text.show(sk1)
         assert rendered.contains("<REDACTED>")
     }
@@ -91,31 +90,25 @@ test "join token sign, verify, clock skew, tampering, and expiry" {
         let claims = sample_join_claims(1, 1000, 1600)
         let tok = sign_join_token(hub_sk, claims)?
 
-        // Valid at issued_at_s and within 30s clock skew.
         let ok1 = try verify_join_token(ring, tok, "cluster-alpha", 1000)
         assert ok1.is_ok()
         let ok_skew = try verify_join_token(ring, tok, "cluster-alpha", 970)
         assert ok_skew.is_ok()
 
-        // Beyond 30s skew before issued_at_s -> NotYetValid.
         let too_early = try verify_join_token(ring, tok, "cluster-alpha", 969)
         assert too_early == .Err(.NotYetValid)
 
-        // At or past expires_at_s -> Expired.
         let expired = try verify_join_token(ring, tok, "cluster-alpha", 1600)
         assert expired == .Err(.Expired)
 
-        // Wrong cluster_id -> MalformedToken.
         let wrong_cluster = try verify_join_token(ring, tok, "cluster-beta", 1100)
         assert wrong_cluster == .Err(.MalformedToken)
 
-        // Tampered claims -> InvalidSignature.
         let tampered_claims = tok.clone()
         tampered_claims.claims.spoke_id = "spoke-evil-99"
         let bad_claims = try verify_join_token(ring, tampered_claims, "cluster-alpha", 1100)
         assert bad_claims == .Err(.InvalidSignature)
 
-        // Tampered signature -> InvalidSignature.
         let tampered_sig = tok.clone()
         tampered_sig.signature_hex = tamper_hex_first_byte(tampered_sig.signature_hex)
         let bad_sig = try verify_join_token(ring, tampered_sig, "cluster-alpha", 1100)
@@ -133,33 +126,26 @@ test "lease token sign, verify, tamper, expiry, skew, and spoke mismatch" {
         let claims = sample_lease_claims(1, spoke1_sk.pubkey_fp_hex, false, 2000, 2600)
         let tok = sign_lease_token(hub_sk, claims)?
 
-        // Valid verification for bound spoke within window and skew.
         let verified = verify_lease_token(ring, tok, spoke1_sk.pubkey_fp_hex, 2100)?
         assert verified.job_id == "job-1001"
         assert verified.bound_spoke_pubkey_fp == spoke1_sk.pubkey_fp_hex
         assert (try verify_lease_token(ring, tok, spoke1_sk.pubkey_fp_hex, 1970)).is_ok()
 
-        // Too early (> 30s before issued_at_s).
         assert (try verify_lease_token(ring, tok, spoke1_sk.pubkey_fp_hex, 1969)) == .Err(.NotYetValid)
 
-        // Expired at boundary and after.
         assert (try verify_lease_token(ring, tok, spoke1_sk.pubkey_fp_hex, 2600)) == .Err(.Expired)
         assert (try verify_lease_token(ring, tok, spoke1_sk.pubkey_fp_hex, 3000)) == .Err(.Expired)
 
-        // Wrong spoke fingerprint rejected.
         assert (try verify_lease_token(ring, tok, spoke2_sk.pubkey_fp_hex, 2100)) == .Err(.SpokeMismatch)
 
-        // Tampered payload rejected.
         let tampered = tok.clone()
         tampered.claims.generation = 99
         assert (try verify_lease_token(ring, tampered, spoke1_sk.pubkey_fp_hex, 2100)) == .Err(.InvalidSignature)
 
-        // Tampered signature rejected.
         let bad_sig = tok.clone()
         bad_sig.signature_hex = tamper_hex_first_byte(bad_sig.signature_hex)
         assert (try verify_lease_token(ring, bad_sig, spoke1_sk.pubkey_fp_hex, 2100)) == .Err(.InvalidSignature)
 
-        // Untrusted fork without strict_vm_isolation rejected at sign time.
         let unsafe_fork = sample_lease_claims(1, spoke1_sk.pubkey_fp_hex, true, 2000, 2600)
         unsafe_fork.strict_vm_isolation = false
         assert (try sign_lease_token(hub_sk, unsafe_fork)) == .Err(.MalformedToken)
@@ -189,33 +175,27 @@ test "overlapping key rotation verifies both old and new keys until retired" {
         let ring = KeyRing.new(hub_k1.verifying_key())
         assert ring.active_key_id == 1
 
-        // Mint lease under key 1.
         let tok1 = sign_lease_token(
             hub_k1,
             sample_lease_claims(1, spoke_sk.pubkey_fp_hex, false, 1000, 2000),
         )?
 
-        // Rotate to key 2; old key 1 remains in overlap window.
         ring.rotate_to(hub_k2.verifying_key())
         assert ring.active_key_id == 2
         assert ring.find_key(1).is_some()
         assert ring.find_key(2).is_some()
 
-        // Mint lease under key 2.
         let tok2 = sign_lease_token(
             hub_k2,
             sample_lease_claims(2, spoke_sk.pubkey_fp_hex, false, 1100, 2100),
         )?
 
-        // BOTH old and new tokens verify cleanly during overlap.
         assert (try verify_lease_token(ring, tok1, spoke_sk.pubkey_fp_hex, 1200)).is_ok()
         assert (try verify_lease_token(ring, tok2, spoke_sk.pubkey_fp_hex, 1200)).is_ok()
 
-        // Refuses to retire active key 2.
         assert !ring.retire_key(2)
         assert ring.find_key(2).is_some()
 
-        // Retire old key 1 -> tok1 immediately fails UnknownKeyId while tok2 keeps working.
         assert ring.retire_key(1)
         assert ring.find_key(1).is_none()
         assert (try verify_lease_token(ring, tok1, spoke_sk.pubkey_fp_hex, 1200)) == .Err(.UnknownKeyId)
@@ -242,7 +222,6 @@ test "immediate spoke revocation rejects unexpired tokens for revoked spoke only
         assert (try verify_lease_token(ring, tok1, spoke1.pubkey_fp_hex, 1200)).is_ok()
         assert (try verify_lease_token(ring, tok2, spoke2.pubkey_fp_hex, 1200)).is_ok()
 
-        // Immediately revoke spoke1.
         ring.revoke_spoke(spoke1.pubkey_fp_hex)
         assert ring.is_spoke_revoked(spoke1.pubkey_fp_hex)
         assert !ring.is_spoke_revoked(spoke2.pubkey_fp_hex)
@@ -264,26 +243,20 @@ test "attestation challenge-response succeeds and rejects replay, wrong key, exp
 
         let proof = sign_attestation(spoke1_sk, challenge, 5005)?
 
-        // Valid proof verifies.
         assert (try verify_attestation(spoke1_sk.verifying_key(), ring, challenge, proof, 5010)).is_ok()
 
-        // Wrong verifying key fails SpokeMismatch.
         assert (try verify_attestation(spoke2_sk.verifying_key(), ring, challenge, proof, 5010)) == .Err(.SpokeMismatch)
 
-        // Wrong challenge fails MalformedToken.
         let other_challenge = challenge.clone()
         other_challenge.challenge_hex = tamper_hex_first_byte(other_challenge.challenge_hex)
         assert (try verify_attestation(spoke1_sk.verifying_key(), ring, other_challenge, proof, 5010)) == .Err(.MalformedToken)
 
-        // Tampered timestamp fails InvalidSignature.
         let tampered_proof = proof.clone()
         tampered_proof.timestamp_s = 5006
         assert (try verify_attestation(spoke1_sk.verifying_key(), ring, challenge, tampered_proof, 5010)) == .Err(.InvalidSignature)
 
-        // Expired challenge fails Expired.
         assert (try verify_attestation(spoke1_sk.verifying_key(), ring, challenge, proof, 5060)) == .Err(.Expired)
 
-        // Revoked spoke fails RevokedSpoke immediately.
         ring.revoke_spoke(spoke1_sk.pubkey_fp_hex)
         assert (try verify_attestation(spoke1_sk.verifying_key(), ring, challenge, proof, 5010)) == .Err(.RevokedSpoke)
     }
@@ -295,7 +268,6 @@ test "cache namespace authorization enforces exact read/write boundaries and sig
         let spoke_sk = SigningKey.from_seed(10, seed_with_byte(92))?
         let ring = KeyRing.new(hub_sk.verifying_key())
 
-        // 1. Trusted main-branch lease.
         let main_claims = sample_lease_claims(1, spoke_sk.pubkey_fp_hex, false, 1000, 2000)
         assert verify_cache_access(main_claims, "protected/acme/demo/main", false)
         assert verify_cache_access(main_claims, "protected/acme/demo/main", true)
@@ -304,7 +276,6 @@ test "cache namespace authorization enforces exact read/write boundaries and sig
         assert !verify_cache_access(main_claims, "", false)
         assert !verify_cache_access(main_claims, "", true)
 
-        // 2. Untrusted fork PR lease: can read protected/main + isolated fork, write ONLY isolated fork.
         let fork_claims = sample_lease_claims(1, spoke_sk.pubkey_fp_hex, true, 1000, 2000)
         assert verify_cache_access(fork_claims, "protected/acme/demo/main", false)
         assert verify_cache_access(fork_claims, "isolated/acme/demo/fork/pr-42", false)
@@ -313,7 +284,6 @@ test "cache namespace authorization enforces exact read/write boundaries and sig
         assert !verify_cache_access(fork_claims, "isolated/acme/demo/fork/pr-99", true)
         assert !verify_cache_access(fork_claims, "isolated/acme/demo/fork/pr-99", false)
 
-        // 3. Domain-separated signed cache access requests (DOMAIN_CACHE_V1).
         let ok_write_req = CacheAccessRequestV1 {
             version: TOKEN_VERSION_V1,
             lease_jti: fork_claims.jti.clone(),
@@ -326,7 +296,6 @@ test "cache namespace authorization enforces exact read/write boundaries and sig
         let signed_ok = sign_cache_request(spoke_sk, ok_write_req)?
         assert (try verify_cache_request(spoke_sk.verifying_key(), ring, fork_claims, signed_ok, 1105)).is_ok()
 
-        // Fork trying to write protected/main fails even with valid signature.
         let bad_write_req = CacheAccessRequestV1 {
             version: TOKEN_VERSION_V1,
             lease_jti: fork_claims.jti.clone(),
@@ -392,15 +361,6 @@ test "LeaseTokenClaimsV1.from_lease integrates with acr_core lease and job recor
     }
 }
 
-// ============================================================================
-// EXHAUSTIVE FORMAL VERIFICATION: ZERO-DOWNTIME KEY ROTATION & REVOCATION
-// ============================================================================
-// Keys: 0, 1, 2 (up to 3 key generations)
-// Spokes: 0, 1
-// Tokens: 2 tracked slots (one per spoke):
-//   tok_present[s]: whether a lease token was minted for spoke s
-//   tok_key[s]: signing key_id (0..2)
-//   tok_exp[s]: expiry tick (clock + 2 at mint time)
 @derive(Eq, Hash, Copy, Show)
 struct KeyRingState {
     clock: u8,
@@ -504,7 +464,7 @@ impl verify.Model<KeyRingState, KeyRingAction> for KeyRotationModel {
             }
             .RetireKey { key_id } => {
                 let ki = key_id.to_u64()
-                // Mirrors KeyRing.retire_key: refuses retiring active_key_id.
+
                 if key_id == next.active_key || !next.key_in_ring[ki] {
                     return .None
                 }
@@ -531,7 +491,7 @@ impl verify.Model<KeyRingState, KeyRingAction> for KeyRotationModel {
     }
 
     fn check(_m: Self, st: KeyRingState, mut broken: Vec<verify.FailureId>) {
-        // 1. Active key is always present in the key ring.
+
         if !st.key_in_ring[st.active_key.to_u64()] {
             broken.push(verify.FailureId.invariant("ActiveKeyAlwaysPresent", .Custom("active_missing")))
         }
@@ -546,28 +506,22 @@ impl verify.Model<KeyRingState, KeyRingAction> for KeyRotationModel {
             let other_spoke: u8 = if s == 0 { 1 } else { 0 }
             let cross_ok = model_verify_token(st, s, other_spoke)
 
-            // 2. Cross-spoke presentation is ALWAYS rejected.
             if cross_ok {
                 broken.push(verify.FailureId.invariant("CrossSpokeRejected", .Custom("cross_spoke_accepted")))
             }
 
-            // 3. Immediate revocation: revoked spoke NEVER verifies.
             if st.spoke_revoked[si] && self_ok {
                 broken.push(verify.FailureId.invariant("ImmediateRevocation", .Custom("revoked_spoke_verified")))
             }
 
-            // 4. Retired key NEVER verifies.
             if st.key_retired[kid] && self_ok {
                 broken.push(verify.FailureId.invariant("RetiredKeyRejected", .Custom("retired_key_verified")))
             }
 
-            // 5. Expired token NEVER verifies.
             if st.clock >= st.tok_exp[si] && self_ok {
                 broken.push(verify.FailureId.invariant("ExpiredTokenRejected", .Custom("expired_verified")))
             }
 
-            // 6. Zero-downtime overlap: unexpired, non-revoked token under a non-retired key MUST verify,
-            //    even after active_key rotated to a newer generation!
             if !st.spoke_revoked[si] && !st.key_retired[kid] && st.clock < st.tok_exp[si] && !self_ok {
                 broken.push(verify.FailureId.invariant("ZeroDowntimeOverlap", .Custom("valid_overlap_dropped")))
             }

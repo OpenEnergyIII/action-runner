@@ -1,13 +1,11 @@
 namespace acr_forge
 
-/// Structured HTTP or payload error returned by outbound Forge adapters.
 @derive(Eq, Show, std.Json)
 pub struct ForgeError {
     pub status: u16,
     pub message: str,
 }
 
-/// Configuration for a GitHub Actions Runner Scale Set session poller & JIT minter.
 @derive(Show)
 pub struct ScaleSetConfig {
     pub forge_id: str,
@@ -19,7 +17,6 @@ pub struct ScaleSetConfig {
     pub timeout_ms: u64 = 30_000,
 }
 
-/// Active GitHub Actions Runner Scale Set message-queue session credentials.
 @derive(Show)
 pub struct ScaleSetSession {
     pub session_id: str,
@@ -27,7 +24,6 @@ pub struct ScaleSetSession {
     pub message_queue_token: std.Redacted<str>,
 }
 
-/// Normalized lifecycle event kind received from a Forge job queue.
 @derive(Eq, Hash, Show, Copy, std.Json)
 pub enum ForgeJobEventKind {
     JobQueued,
@@ -36,7 +32,6 @@ pub enum ForgeJobEventKind {
     JobCancelled,
 }
 
-/// Normalized CI job lifecycle event emitted by GitHub Scale Sets or Forgejo/Gitea.
 @derive(Eq, Show, std.Json)
 pub struct ForgeJobEvent {
     pub message_id: u64,
@@ -49,16 +44,11 @@ pub struct ForgeJobEvent {
     pub is_untrusted_fork: bool,
 }
 
-/// Ephemeral single-use JIT runner configuration minted by GitHub Scale Sets.
 @derive(Show)
 pub struct JitRunnerConfig {
     pub runner_name: str,
     pub encoded_jit_config: std.Redacted<str>,
 }
-
-// ============================================================================
-// Wire JSON DTOs (`@derive(std.Json)`) for GitHub Actions Runner Scale Sets API
-// ============================================================================
 
 @derive(Eq, Show, std.Json)
 pub struct ScaleSetSessionRequestDto {
@@ -168,10 +158,6 @@ priv struct ApiErrorBodyDto {
     pub message: Option<str>,
     pub error: Option<str>,
 }
-
-// ============================================================================
-// Pure helpers & JSON payload parsers
-// ============================================================================
 
 priv fn trim_trailing_slash(url: str) -> str {
     let s = url.trim()
@@ -528,7 +514,6 @@ priv fn append_events_from_message(
     }
 }
 
-/// Decodes a Scale Set session creation JSON response into a redacted `ScaleSetSession`.
 pub fn parse_scaleset_session(payload: str) -> ScaleSetSession fails { ForgeError } {
     let dto = std.json.decode<ScaleSetSessionResponseDto>(payload) catch {
         std.json.Bad { .. } => fail ForgeError {
@@ -552,8 +537,6 @@ pub fn parse_scaleset_session(payload: str) -> ScaleSetSession fails { ForgeErro
     }
 }
 
-/// Decodes a GitHub Actions Runner Scale Set message-queue JSON response (collection wrapper,
-/// direct array, or single message envelope) into normalized `ForgeJobEvent`s.
 pub fn parse_scaleset_messages(payload: str) -> Vec<ForgeJobEvent> fails { ForgeError } {
     let trimmed = payload.trim()
     if trimmed.is_empty() {
@@ -591,7 +574,6 @@ pub fn parse_scaleset_messages(payload: str) -> Vec<ForgeJobEvent> fails { Forge
     out
 }
 
-/// Decodes a `generate-jitconfig` JSON response into a redacted `JitRunnerConfig`.
 pub fn parse_jit_config(payload: str, fallback_runner_name: str) -> JitRunnerConfig fails { ForgeError } {
     let dto = std.json.decode<JitConfigResponseDto>(payload) catch {
         std.json.Bad { .. } => fail ForgeError {
@@ -624,16 +606,6 @@ pub fn parse_jit_config(payload: str, fallback_runner_name: str) -> JitRunnerCon
     }
 }
 
-/// Pure mapper converting a `ForgeJobEvent` and its workflow labels into an `acr_core.JobRecord`.
-///
-/// - OS labels: `macos` / `darwin` -> `.Darwin`; default `.Linux`.
-/// - Arch labels: `arm64` / `aarch64` -> `.Aarch64`; `x64` / `x86_64` -> `.X86_64`; default `.Any`.
-/// - Size profiles:
-///   - `size:small`  -> 2c / 2G / 10G (`2000` mCPU, `2048` MB RAM, `10_000` MB disk)
-///   - `size:medium` -> 4c / 8G / 30G (`4000` mCPU, `8192` MB RAM, `30_000` MB disk)
-///   - `size:large`  -> 8c / 16G / 60G (`8000` mCPU, `16384` MB RAM, `60_000` MB disk)
-///   - default       -> 2c / 4G / 20G (`2000` mCPU, `4096` MB RAM, `20_000` MB disk)
-/// - Preserves `is_untrusted_fork` (promoting `"fork"` label as well), `base_branch`, and `head_scope`.
 pub fn map_event_to_job(forge_id: str, ev: ForgeJobEvent) -> acr_core.JobRecord {
     let req_os: acr_core.OsFamily = .Linux
     let req_arch: acr_core.CpuArch = .Any
@@ -724,12 +696,6 @@ pub fn map_event_to_job(forge_id: str, ev: ForgeJobEvent) -> acr_core.JobRecord 
     }
 }
 
-// ============================================================================
-// Outbound GitHub Actions Runner Scale Sets HTTP Client Operations
-// ============================================================================
-
-/// Acquires an exclusive Scale Set message-queue session:
-/// `POST ${api_base_url}/orgs/${owner}/actions/runner-scalesets/${scale_set_id}/sessions`
 pub fn acquire_session(cfg: ScaleSetConfig) -> ScaleSetSession needs { http.Client } fails { ForgeError } {
     let base = trim_trailing_slash(cfg.api_base_url)
     let url = "$base/orgs/${cfg.owner}/actions/runner-scalesets/${cfg.scale_set_id}/sessions"
@@ -753,8 +719,6 @@ pub fn acquire_session(cfg: ScaleSetConfig) -> ScaleSetSession needs { http.Clie
     parse_scaleset_session(text)?
 }
 
-/// Long-polls the Scale Set message queue for job lifecycle events:
-/// `GET ${message_queue_url}?lastMessageId=${last_message_id}`
 pub fn poll_messages(
     session: ScaleSetSession,
     last_message_id: u64,
@@ -780,8 +744,6 @@ pub fn poll_messages(
     parse_scaleset_messages(text)?
 }
 
-/// Acknowledges and deletes a processed message from the Scale Set queue:
-/// `DELETE ${message_queue_url}/${message_id}`
 pub fn ack_message(
     session: ScaleSetSession,
     message_id: u64,
@@ -810,8 +772,6 @@ pub fn ack_message(
     ensure_status_ok(resp, "ack_message")?
 }
 
-/// Mints a single-use ephemeral runner JIT configuration for a leased job:
-/// `POST ${api_base_url}/orgs/${owner}/actions/runner-scalesets/${scale_set_id}/generate-jitconfig`
 pub fn mint_jit_config(
     cfg: ScaleSetConfig,
     runner_name: str,

@@ -1,4 +1,3 @@
-/// Hub HTTP control router, Spoke HTTP client, and control-plane wire DTOs.
 Package {
     name: "acr_net"
     src: "."

@@ -1,4 +1,3 @@
-# Example OpenTofu / Terraform stack: 1c/1G Proxmox Hub VM + optional Cloudflare One or Tailscale overlay
 terraform {
   required_version = ">= 1.6.0"
 }

@@ -42,7 +42,6 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
       pollMs: 40,
     });
 
-    // Enqueue a job whose runner holds the sandbox open until we SIGKILL the Hub mid-lease
     const jobStartedMarker = path.join(tmp, "inflight-started.marker");
     const releaseRunnerMarker = path.join(tmp, "release-runner.marker");
     const runnerCmd = `printf '%s' "$ACR_JOB_ID" > "${jobStartedMarker}" && i=0; while [ ! -f "${releaseRunnerMarker}" ] && [ "$i" -lt 150 ]; do i=$((i+1)); sleep 0.02; done`;
@@ -73,7 +72,6 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
       once: true,
     });
 
-    // Wait until the Spoke has received the lease and started executing the runner command
     const markerDeadline = Date.now() + 8_000;
     while (Date.now() < markerDeadline && !fs.existsSync(jobStartedMarker)) {
       await Bun.sleep(25);
@@ -86,12 +84,10 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
     expect(preCrash.next_generation).toBeGreaterThanOrEqual(2);
     const savedNextGen = preCrash.next_generation;
 
-    // Hard-crash Hub with SIGKILL (-9) without graceful shutdown, then let the runner & `--once` Spoke exit cleanly
     await hub1.killSigkill();
     fs.writeFileSync(releaseRunnerMarker, "done");
     await spoke.waitForExit(5_000);
 
-    // Restart `acr hub` on the EXACT same SQLite database and Ed25519 signing key
     const hub2 = await startAcrHub({
       tempDir: tmp,
       listen: "127.0.0.1:0",
@@ -105,11 +101,11 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
     const recovered = await ctlStatus(hub2.hubUrl);
     expect(recovered.cluster_id).toBe(clusterId);
     expect(recovered.spokes_total).toBe(1);
-    // Zero-split-brain recovery rule: all recovered Spokes start offline until re-attested!
+
     expect(recovered.spokes_online).toBe(0);
     expect(recovered.spokes[0]?.spoke_id).toBe(spokeId);
     expect(recovered.spokes[0]?.online).toBe(false);
-    // In-flight lease recovered into `Reclaiming` phase and monotonic `next_generation` preserved
+
     expect(recovered.leases_reclaiming).toBe(1);
     expect(recovered.next_generation).toBe(savedNextGen);
     expect(recovered.jobs.some((j) => j.job_id === "job-wal-inflight-1")).toBe(
@@ -156,7 +152,6 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
       (st) => st.spokes_total === 1 && st.spokes_online === 1,
     );
 
-    // 1. Drain Spoke via `acr ctl spoke drain`
     const drainRes = await runAcr([
       "ctl",
       "--hub",
@@ -180,7 +175,6 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
     expect(spokesList.length).toBe(1);
     expect(spokesList[0]?.draining).toBe(true);
 
-    // 2. Enqueue a job while Spoke is draining — confirm it stays queued across heartbeats
     const enq1 = await runAcr([
       "ctl",
       "--hub",
@@ -199,7 +193,6 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
     expect(stDrained.jobs_done).toBe(0);
     expect(fs.existsSync(executedLog)).toBe(false);
 
-    // 3. Cancel the queued job via `acr ctl job cancel`
     const cancelRes = await runAcr([
       "ctl",
       "--hub",
@@ -218,7 +211,6 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
     );
     expect(cancelledJob?.status).toBe("Cancelled");
 
-    // 4. Enqueue a fresh job, undrain the Spoke, and verify eligibility is restored
     const enq2 = await runAcr([
       "ctl",
       "--hub",
@@ -249,7 +241,6 @@ describe("Outside-In Crash Recovery, Fencing, and Operator Control (acr ctl)", (
       "job-after-undrain",
     );
 
-    // 5. Evict Spoke cleanly via `acr ctl spoke evict --force`
     await spoke.stop();
     const evictRes = await runAcr([
       "ctl",

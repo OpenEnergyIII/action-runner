@@ -219,7 +219,6 @@ test "FirecrackerDriver lifecycle spawns VMM, writes 0600 JIT, and destroys clea
         assert !std.sys.Fs.exists(std.path.join(state_dir, handle.instance_id))?
         assert drv.status(handle)? == .Dead
 
-        // Second destroy_fenced is completely idempotent
         drv.destroy_fenced(handle)?
     }
 }
@@ -249,7 +248,7 @@ test "DarwinVzDriver enforces APPLE_MAX_DARWIN_VMS=2, builds cp -c, and cleans c
         }
         assert (try drv_capped.validate_darwin_slot(darwin_spec, 0)).is_err()
         assert (try drv_one.validate_darwin_slot(darwin_spec, 2)).is_err()
-        // Surplus Linux ARM64 VMs on the same Mac mini are permitted even when 2 macOS VMs run
+
         assert (try drv_capped.validate_darwin_slot(linux_surplus_spec, 2)).is_ok()
 
         let tmp = std.r#test.TempDir.with_prefix("acr-vz-test-")?
@@ -484,15 +483,13 @@ test "ExecSandboxDriver runs end-to-end in TempDir with 0600 JIT secret and fenc
         write_exec_script(runner_script, script)?
 
         let drv = ExecSandboxDriver.custom(work_root, runner_script)
-        // Refuses untrusted fork PR by default
+
         let fork_spec = sample_spec("fork-untrusted", .Linux, true)
         assert (try drv.create_and_start(fork_spec)).is_err()
 
-        // Refuses path traversal job_id
         let traversal_spec = sample_spec("../escape", .Linux, false)
         assert (try drv.create_and_start(traversal_spec)).is_err()
 
-        // Runs trusted job inside isolated `${work_root}/${job_id}-g${generation}`
         let trusted_spec = sample_spec("e2e-build-77", .Linux, false)
         let unified = UnifiedDriver.Exec { driver: drv.clone() }
         let handle = unified.create_and_start(trusted_spec)?
@@ -502,34 +499,28 @@ test "ExecSandboxDriver runs end-to-end in TempDir with 0600 JIT secret and fenc
         assert std.sys.Fs.exists(expected_dir)?
         assert unified.status(handle)? == .Exited { code: 0 }
 
-        // Verify JIT secret file inside ephemeral dir has strict 0600 permissions
         let jit_file = std.path.join(expected_dir, ".acr_jit_config")
         let jit_stat = std.sys.Fs.stat(jit_file)?
         assert (jit_stat.mode & 0o777) == 0o600
 
-        // Verify child subprocess received all required ACR_* env vars and read 0600 JIT secret
         let captured = std.sys.Fs.read_text(out_report)?
         assert captured.trim() == "job=e2e-build-77|gen=3|cache=http://169.254.1.1:9092|strict=false|jit=jit-top-secret-token-v1"
 
-        // Verify non-zero exit code capture
         let fail_drv = ExecSandboxDriver.custom(work_root, "exit 17")
         let fail_spec = sample_spec("e2e-fail-17", .Linux, false)
         let fail_handle = fail_drv.create_and_start(fail_spec)?
         assert fail_drv.status(fail_handle)? == .Exited { code: 17 }
 
-        // Verify sweep_orphans cleans e2e-fail-17-g3 while preserving active e2e-build-77-g3
         let sweep = drv.sweep_orphans(["e2e-build-77-g3"])?
         assert sweep == SweepReport { checked: 2, destroyed: 1 }
         assert std.sys.Fs.exists(expected_dir)?
         assert !std.sys.Fs.exists(fail_handle.ephemeral_disk_path)?
 
-        // Verify destroy_fenced forcefully removes the ephemeral work directory and 0600 JIT file
         unified.destroy_fenced(handle)?
         assert !std.sys.Fs.exists(expected_dir)?
         assert !std.sys.Fs.exists(jit_file)?
         assert unified.status(handle)? == .Dead
 
-        // Verify idempotent repeat destroy_fenced
         unified.destroy_fenced(handle)?
     }
 }
@@ -671,4 +662,3 @@ test "SandboxDriver trait backward-compatibility verified across generic callers
     assert exercise_trait(fc, fork_spec)? == .Running
     assert (try exercise_trait(bvm, fork_spec)).is_err()
 }
-

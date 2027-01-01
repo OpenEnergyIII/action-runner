@@ -71,7 +71,6 @@ describe("Outside-In Hub + Spoke Lifecycle E2E", () => {
     const spokeExit = await spoke.waitForExit(10_000);
     expect(spokeExit.exitCode).toBe(0);
 
-    // 1. Verify real runner subprocess executed with ACR_JOB_ID, ACR_GENERATION, and 0600 ACR_JIT_FILE
     expect(fs.existsSync(proofFile)).toBe(true);
     const proofContent = fs.readFileSync(proofFile, "utf8");
     const [recordedJobId, recordedGen, recordedJitPath, recordedJitValue] =
@@ -81,13 +80,11 @@ describe("Outside-In Hub + Spoke Lifecycle E2E", () => {
     expect(recordedJitPath).toContain("job-direct-01-g1");
     expect(recordedJitValue).toBe("DIRECT_E2E_JIT_SECRET_777");
 
-    // 2. Verify ephemeral sandbox workspace & JIT secret file were completely destroyed after completion
     expect(fs.existsSync(path.join(workRoot, "job-direct-01-g1"))).toBe(false);
     if (recordedJitPath) {
       expect(fs.existsSync(recordedJitPath)).toBe(false);
     }
 
-    // 3. Verify Hub status via real `acr ctl status --json`
     const status = await ctlStatus(hub.hubUrl);
     expect(status.cluster_id).toBe(clusterId);
     expect(status.spokes_total).toBe(1);
@@ -193,7 +190,6 @@ credentials_secret_ref = "env:ACR_GITHUB_TOKEN"
     const spokeExit = await spoke.waitForExit(10_000);
     expect(spokeExit.exitCode).toBe(0);
 
-    // 1. Verify Mock GitHub Scale Sets API interactions
     expect(mockGh.acquiredSessions.length).toBeGreaterThanOrEqual(1);
     expect(mockGh.acquiredSessions[0]?.owner).toBe("example-org");
     expect(mockGh.acquiredSessions[0]?.scaleSetId).toBe(101);
@@ -205,16 +201,13 @@ credentials_secret_ref = "env:ACR_GITHUB_TOKEN"
     expect(mockGh.mintedJitConfigs[0]?.runnerName).toBe("acr-gh-job-1001");
     expect(mockGh.ackedMessageIds).toContain(queuedMessageId);
 
-    // 2. Verify minted JIT payload reached the Spoke's ephemeral runner subprocess
     expect(fs.existsSync(proofFile)).toBe(true);
     expect(fs.readFileSync(proofFile, "utf8")).toBe(
       `gh-job-1001=${expectedJit}`,
     );
 
-    // 3. Verify ephemeral workspace was destroyed
     expect(fs.existsSync(path.join(workRoot, "gh-job-1001-g1"))).toBe(false);
 
-    // 4. Verify `acr ctl status --json` shows completed job and zero active leases
     const status = await ctlStatus(hub.hubUrl);
     expect(status.jobs_done).toBe(1);
     expect(status.leases_active).toBe(0);

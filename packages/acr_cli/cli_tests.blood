@@ -86,7 +86,6 @@ test "pki key seed persistence and AWS-LC signed join-token verification" {
         assert k1_res.is_ok()
         let .Ok(k1) = move k1_res else { return }
 
-        // Reloading existing seed file must preserve identical verifying key fingerprint
         let k2_res = load_or_create_signing_key(key_path, 1u32)
         assert k2_res.is_ok()
         let .Ok(k2) = move k2_res else { return }
@@ -100,9 +99,9 @@ test "pki key seed persistence and AWS-LC signed join-token verification" {
         let tok_json = std.json.encode(signed)
 
         assert verify_any_signed_token(vk, tok_json, 10_100i64)
-        // Expired token is rejected
+
         assert !verify_any_signed_token(vk, tok_json, 10_700i64)
-        // Wrong verifying key is rejected
+
         let other_key = acr_crypto.SigningKey.generate(1u32)?
         assert !verify_any_signed_token(other_key.verifying_key(), tok_json, 10_100i64)
     }
@@ -142,7 +141,6 @@ test "build_spoke_driver supports all 10 driver IDs and enforces strict-vm rules
         assert res.is_ok()
     }
 
-    // Default exec_sandbox has strict_vm == false; explicit --strict-vm true enables test override
     let .Ok((_, drv_default, sv_default)) = build_spoke_driver(
         "exec_sandbox",
         cfg,
@@ -183,7 +181,6 @@ test "spoke boot crash-ledger sweep and LaunchLease cryptographic + strict-VM de
         let marker_file = std.path.join(tmp.path(), "marker.txt")
         std.sys.Fs.make_dir_all(work_root)?
 
-        // Create a leftover orphan sandbox directory and ledger entry before Spoke boot
         let orphan_dir = std.path.join(work_root, "orphan-job-g1")
         std.sys.Fs.make_dir_all(orphan_dir)?
         std.sys.write_text(std.path.join(orphan_dir, "leftover.txt"), "stale")?
@@ -217,7 +214,6 @@ test "spoke boot crash-ledger sweep and LaunchLease cryptographic + strict-VM de
                 ephemeral_disk_path: orphan_dir.clone(),
             })?
 
-            // 1. Boot sweep must destroy orphan directory and clear ledger
             let swept = sweep_spoke_ledger(drv)?
             assert swept == 1u64
             assert !(std.sys.Fs.exists(orphan_dir) catch { std.sys.IoError { .. } => false })
@@ -228,7 +224,6 @@ test "spoke boot crash-ledger sweep and LaunchLease cryptographic + strict-VM de
             let spoke_key = acr_crypto.SigningKey.generate(10u32)?
             let spoke_ring = acr_crypto.KeyRing.new(hub_key.verifying_key())
 
-            // 2. Lease signed by wrong Hub key -> BootFailed & NEVER boots runner_script!
             let bad_claims = acr_crypto.LeaseTokenClaimsV1 {
                 version: acr_crypto.TOKEN_VERSION_V1,
                 jti: "jti-bad",
@@ -270,7 +265,6 @@ test "spoke boot crash-ledger sweep and LaunchLease cryptographic + strict-VM de
             assert out_bad is .BootFailed { .. }
             assert !(std.sys.Fs.exists(marker_file) catch { std.sys.IoError { .. } => false })
 
-            // 3. Valid signature, but untrusted fork strict_vm=true on non-VM driver -> BootFailed & NEVER boots!
             let fork_claims = acr_crypto.LeaseTokenClaimsV1 {
                 version: acr_crypto.TOKEN_VERSION_V1,
                 jti: "jti-fork",
@@ -312,7 +306,6 @@ test "spoke boot crash-ledger sweep and LaunchLease cryptographic + strict-VM de
             assert out_fork is .BootFailed { .. }
             assert !(std.sys.Fs.exists(marker_file) catch { std.sys.IoError { .. } => false })
 
-            // 4. Valid trusted lease -> executes sandbox, injects JIT secret, cleans work_dir & ledger!
             let ok_claims = acr_crypto.LeaseTokenClaimsV1 {
                 version: acr_crypto.TOKEN_VERSION_V1,
                 jti: "jti-ok",
@@ -382,7 +375,6 @@ test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke 
         let spoke_ledger = std.path.join(tmp.path(), "spoke-ledger.db")
         let job_marker = std.path.join(tmp.path(), "job-ran.txt")
 
-        // 1. Initialize PKI & mint signed join token via real CLI commands
         assert run_pki(["init", "--out-dir", pki_dir.clone()])? == 0u8
         let hub_key_path = std.path.join(pki_dir, "hub.key")
         let hub_pub_path = std.path.join(pki_dir, "hub.pub.json")
@@ -402,7 +394,6 @@ test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke 
         std.sys.write_text(jt_path, std.json.encode(signed_jt))?
         assert run_pki(["verify-token", "--pub", hub_pub_path, "--token", jt_path.clone()])? == 0u8
 
-        // 2. Bind ephemeral loopback port 127.0.0.1:0 and serve live Hub in background task
         let .Ok((_, listen_addr)) = parse_hub_listen_addr("127.0.0.1:0") else {
             assert false
             return
@@ -465,7 +456,6 @@ test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke 
                     hub_task.join_ok()
                 }
 
-                // 3. Verify Hub healthz and enqueue a job via `run_ctl`
                 assert acr_net.client_healthz(hub_url)?
                 assert run_ctl([
                     "--hub",
@@ -479,7 +469,6 @@ test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke 
                     "LIVE_JIT_SECRET_42",
                 ])? == 0u8
 
-                // 4. Run live `run_spoke --once` with `exec_sandbox`
                 let runner_cmd = "printf '%s=' \"$$ACR_JOB_ID\" > '$job_marker' && cat \"$$ACR_JIT_FILE\" >> '$job_marker'"
                 let spoke_rc = run_spoke([
                     "--hub",
@@ -504,7 +493,6 @@ test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke 
                 ])?
                 assert spoke_rc == 0u8
 
-                // 5. Verify runner executed with injected JIT secret and status shows 1 completed job
                 assert std.sys.Fs.read_text(job_marker)? == "job-live-1=LIVE_JIT_SECRET_42"
                 let st = acr_net.client_ctl_status(hub_url)?
                 assert st.spokes_total == 1u64
@@ -512,7 +500,6 @@ test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke 
                 assert st.jobs_done == 1u64
                 assert st.leases_active == 0u64
 
-                // 6. Exercise ctl drain -> undrain -> job cancel -> spoke evict
                 assert run_ctl(["--hub", hub_url.clone(), "spoke", "drain", "spoke-e2e-1"])? == 0u8
                 assert acr_net.client_ctl_status(hub_url)?.spokes[0].draining
                 assert run_ctl(["--hub", hub_url.clone(), "spoke", "undrain", "spoke-e2e-1"])? == 0u8
@@ -541,7 +528,6 @@ test "live loopback E2E: Hub TCP listener + SQLite WAL + PKI join token + Spoke 
             }
         }
 
-        // 7. Re-open persisted Hub SQLite DB and verify crash recovery invariants
         provide { sql.sqlite.Open(hub_db, sql.sqlite.OpenOptions {}) } {
             let recovered_after = acr_store.load_recovery_state()?
             assert recovered_after.check_invariants().is_empty()

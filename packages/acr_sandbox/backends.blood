@@ -1,9 +1,5 @@
 namespace acr_sandbox
 
-// ---------------------------------------------------------------------------
-// Shared Security, Formatting, and Process Helpers
-// ---------------------------------------------------------------------------
-
 priv fn validate_job_token(driver_id: str, job_id: str) fails { SandboxError } {
     if job_id.is_empty() || job_id == "." || job_id == ".." {
         fail SandboxError {
@@ -30,7 +26,6 @@ priv fn validate_job_token(driver_id: str, job_id: str) fails { SandboxError } {
     }
 }
 
-/// Builds a canonical path-safe instance identifier `<job_id>-g<generation>`.
 pub fn build_instance_id(driver_id: str, job_id: str, generation: u64) -> str fails { SandboxError } {
     validate_job_token(driver_id, job_id)?
     "${job_id}-g${generation}"
@@ -60,7 +55,6 @@ priv fn disk_mb_for(disk_mb: u64) -> u64 {
     }
 }
 
-/// Formats millicores into decimal CPU units (e.g. `2000` -> `"2"`, `1500` -> `"1.5"`, `250` -> `"0.25"`).
 pub fn format_cpu_units(cpu_milli: u64) -> str {
     let eff = if cpu_milli == 0 { 1000 } else { cpu_milli }
     let whole = eff / 1000
@@ -122,8 +116,6 @@ priv fn sanitize_image_slug(image_ref: str) -> str {
     out
 }
 
-/// Writes sensitive material (such as a JIT runner token) into a `0600` owner-only file.
-/// Never logs or embeds `secret_text` in any error message.
 priv fn write_secret_file_0600(driver_id: str, path: str, secret_text: str) needs { std.sys.Fs } fails { SandboxError } {
     let os_path = std.path.OsPath.from_str(path)
     let fd = std.sys.Fs.open_mode_os(os_path, .Truncate, 0o600) catch {
@@ -313,10 +305,6 @@ priv fn run_teardown_command_idempotent(driver_id: str, cmd: std.sys.Command) ne
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. FirecrackerConfig & FirecrackerDriver (Linux KVM & BloodVM)
-// ---------------------------------------------------------------------------
-
 @derive(Eq, Show, std.Json)
 pub struct FirecrackerBootSource {
     pub kernel_image_path: str,
@@ -354,8 +342,6 @@ pub struct FirecrackerVmJson {
     pub vsock: FirecrackerVsock,
 }
 
-/// Generates a valid Firecracker / BloodVM `--config-file` JSON payload
-/// containing `boot-source`, `drives` (RO squashfs + RW scratch), `machine-config`, and `vsock`.
 pub fn render_firecracker_vm_json(
     spec: SandboxSpec,
     kernel_path: str,
@@ -598,16 +584,10 @@ pub fn FirecrackerDriver.sweep_orphans(
     SweepReport { checked: checked, destroyed: destroyed }
 }
 
-// ---------------------------------------------------------------------------
-// 2. DarwinVzDriver (Mac mini Apple Silicon Virtualization.framework + APFS)
-// ---------------------------------------------------------------------------
-
-/// Builds `cp -c <base_path> <ephemeral_path>` arguments for instant APFS `clonefile(2)` CoW cloning.
 pub fn build_apfs_clone_args(base_path: str, ephemeral_path: str) -> Vec<str> {
     ["-c", base_path.clone(), ephemeral_path.clone()]
 }
 
-/// Builds the `cp -c <base_path> <ephemeral_path>` APFS zero-copy clone command.
 pub fn build_apfs_clone_command(base_path: str, ephemeral_path: str) -> std.sys.Command {
     let cmd = std.sys.command("cp")
     cmd.args = build_apfs_clone_args(base_path, ephemeral_path)
@@ -669,8 +649,6 @@ priv fn count_on_disk_darwin_clones(clones_dir: str) -> u64 needs { std.sys.Fs }
     count
 }
 
-/// Enforces `validate_driver_for_spec` plus the hard Apple SLA cap `APPLE_MAX_DARWIN_VMS = 2`
-/// on concurrent macOS guests (while permitting surplus Linux ARM64 guests on the same Mac mini).
 pub fn DarwinVzDriver.validate_darwin_slot(
     d: DarwinVzDriver,
     spec: SandboxSpec,
@@ -831,11 +809,6 @@ pub fn DarwinVzDriver.sweep_orphans(
     SweepReport { checked: checked, destroyed: destroyed }
 }
 
-// ---------------------------------------------------------------------------
-// 3. OciDriver (docker / podman / Apple container + krun / kata / runsc)
-// ---------------------------------------------------------------------------
-
-/// Returns `true` when the configured OCI runtime provides microVM or user-space kernel isolation.
 pub fn is_isolated_oci_runtime(runtime: str) -> bool {
     match runtime {
         "krun" | "kata" | "kata-runtime" | "kata-fc" | "kata-qemu" | "runsc" => true
@@ -1094,10 +1067,6 @@ pub fn OciDriver.sweep_orphans(
     }
     SweepReport { checked: checked, destroyed: destroyed }
 }
-
-// ---------------------------------------------------------------------------
-// 4. IncusDriver (Week-1 Home-Lab LXC & QEMU --vm Bridge)
-// ---------------------------------------------------------------------------
 
 @derive(Eq, Show, std.Json)
 pub struct IncusDriver {
@@ -1363,10 +1332,6 @@ pub fn IncusDriver.sweep_orphans(
     SweepReport { checked: checked, destroyed: destroyed }
 }
 
-// ---------------------------------------------------------------------------
-// 5. SystemdNspawnDriver (Zero-Daemon Linux Ephemeral Container + Cgroup v2)
-// ---------------------------------------------------------------------------
-
 @derive(Eq, Show, std.Json)
 pub struct SystemdNspawnDriver {
     pub nspawn_binary: str = "systemd-nspawn",
@@ -1566,12 +1531,6 @@ pub fn SystemdNspawnDriver.sweep_orphans(
     SweepReport { checked: checked, destroyed: destroyed }
 }
 
-// ---------------------------------------------------------------------------
-// 6. OpenShellDriver (Policy-Mediated Zero-Direct-NIC Sandbox)
-// ---------------------------------------------------------------------------
-
-/// Renders a declarative OpenShell sandbox policy YAML enforcing zero direct guest NIC
-/// and fail-closed egress mediation.
 pub fn render_openshell_policy_yaml(spec: SandboxSpec) -> str {
     let out = "apiVersion: openshell.io/v1alpha1\n"
     out.push("kind: SandboxPolicy\n")
@@ -1793,10 +1752,6 @@ pub fn OpenShellDriver.sweep_orphans(
     }
     SweepReport { checked: checked, destroyed: destroyed }
 }
-
-// ---------------------------------------------------------------------------
-// 7. PluginDriver (Out-of-Tree JSON-RPC 2.0 Compute Driver Escape Hatch)
-// ---------------------------------------------------------------------------
 
 @derive(Eq, Show, std.Json)
 pub struct PluginRpcRequest {
@@ -2078,10 +2033,6 @@ pub fn PluginDriver.sweep_orphans(
     }
 }
 
-// ---------------------------------------------------------------------------
-// 8. ExecSandboxDriver (Real Local Subprocess Driver for Solo Dev & E2E Tests)
-// ---------------------------------------------------------------------------
-
 @derive(Eq, Show, std.Json)
 pub struct ExecSandboxDriver {
     pub work_root: str,
@@ -2294,10 +2245,6 @@ pub fn ExecSandboxDriver.sweep_orphans(
     }
     SweepReport { checked: checked, destroyed: destroyed }
 }
-
-// ---------------------------------------------------------------------------
-// UnifiedDriver (Polymorphic Runtime Dispatch Across All Concrete Drivers)
-// ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
 pub enum UnifiedDriver {

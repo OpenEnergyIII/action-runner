@@ -86,14 +86,14 @@ test "best fit bin packing and non-darwin preference for linux jobs" {
     let fx = c.assign_one()
     assert fx.len() == 1
     assert c.leases.len() == 1
-    // Must pick linux-tight (smaller remaining RAM) and never consume scarce Mac slot first.
+
     assert c.leases[0].spoke_id == "linux-tight"
     assert c.check_invariants().is_empty()
 }
 
 test "apple darwin SLA caps at 2 macOS VMs while allowing surplus Linux ARM64 overflow" {
     let c = ClusterState.new()
-    // Even if a misconfigured host advertises 4 Darwin slots, core clamps to APPLE_MAX_DARWIN_VMS (2).
+
     let mac = mac_mini_spoke("mac-mini-01", 24576)
     mac.max_darwin_vms = 4
     let _ = c.register_or_update_spoke(move mac)
@@ -106,7 +106,7 @@ test "apple darwin SLA caps at 2 macOS VMs while allowing surplus Linux ARM64 ov
 
     assert c.assign_one().len() == 1
     assert c.assign_one().len() == 1
-    // 3rd macOS job cannot run (Apple SLA cap = 2), so scheduler leaps to surplus Linux ARM64 job!
+
     let third = c.assign_one()
     assert third.len() == 1
     assert c.leases[2].job_id == "lin-arm-1"
@@ -141,18 +141,15 @@ test "mint failure rollback and capacity refresh preserve budget" {
     assert c.assign_one().len() == 1
     assert c.spokes[0].free.mem_mb == 4096
 
-    // Re-registering with higher capacity must preserve active 4096 MB lease allocation.
     let bigger = linux_vm_spoke("s1", 12288)
     assert c.register_or_update_spoke(move bigger).is_empty()
     assert c.spokes[0].free.mem_mb == 8192
     assert c.check_invariants().is_empty()
 
-    // Shrinking below active allocation must be rejected cleanly.
     let too_small = linux_vm_spoke("s1", 2048)
     assert c.register_or_update_spoke(move too_small).len() == 1
     assert c.spokes[0].total.mem_mb == 12288
 
-    // Minting failure refunds budget and returns job to Queued.
     assert c.forge_jit_mint_failed("j1", 1)
     assert c.leases.is_empty()
     assert c.jobs[0].status == .Queued
@@ -170,36 +167,19 @@ test "permanent spoke death self-fence and force reclaim prevent split-brain" {
     assert c.ack_lease_start("j1", "s1", 1)
 
     assert c.spoke_disconnect("s1")
-    // Force reclaim MUST be refused before Spoke passes self-fence horizon!
+
     assert !c.force_reclaim_fenced_lease("j1", "s1", 1)
 
     assert c.mark_spoke_fenced("s1")
     assert c.force_reclaim_fenced_lease("j1", "s1", 1)
     assert c.jobs[0].status == .Queued
 
-    // Job now safely re-schedules on healthy Spoke s2 with generation 2!
     assert c.assign_one().len() == 1
     assert c.leases[0].spoke_id == "s2"
     assert c.leases[0].generation == 2
     assert c.check_invariants().is_empty()
 }
 
-// ============================================================================
-// EXHAUSTIVE FORMAL VERIFICATION VIA BLOOD `pkg/verify` (`Spec.explore`)
-// ============================================================================
-// Models 3 Jobs (0: Linux trusted, 1: Linux untrusted fork, 2: Darwin macOS)
-// across 3 Spokes (0: Linux KVM VM, 1: Linux non-VM container, 2: Mac mini Darwin)
-// tracking BOTH Hub logical leases AND physical running VMs to prove:
-//   - BudgetConservation
-//   - AppleDarwinSlaLimit (logical + physical <= 2)
-//   - AtMostOneLeasePerJob & NoPhysicalSplitBrain
-//   - EveryPhysicalVmTracked
-//   - UntrustedForkHardwareIsolation
-//   - NoActiveLeaseForTerminalJob
-
-// Job states: 0=Queued, 1=Leased, 2=Running, 3=Done, 4=Cancelled
-// Lease phase: 0=None, 1=Minting, 2=PendingAck, 3=Active, 4=Reclaiming
-// Spoke index in lease/phys: 0..2 when active, 255=None
 @derive(Eq, Hash, Copy, Show)
 struct SchedState {
     job_st: [u8; 3],
@@ -431,7 +411,7 @@ impl verify.Model<SchedState, SchedAction> for SchedulerModel {
                 let si = s.to_u64()
                 if next.spoke_online[si] || next.spoke_fenced[si] { return .None }
                 next.spoke_fenced[si] = true
-                // Local watchdog kills ALL physical VMs on Spoke s before Hub force-reclaim!
+
                 for j in 0u64..3 {
                     if next.phys_spoke[j] == s {
                         next.phys_spoke[j] = 255
@@ -477,7 +457,7 @@ impl verify.Model<SchedState, SchedAction> for SchedulerModel {
     }
 
     fn check(_m: Self, st: SchedState, mut broken: Vec<verify.FailureId>) {
-        // 1. BudgetConservation & AppleDarwinSlaLimit
+
         for s in 0u8..3 {
             let si = s.to_u64()
             let used: u8 = 0
@@ -504,7 +484,6 @@ impl verify.Model<SchedState, SchedAction> for SchedulerModel {
             }
         }
 
-        // 2. EveryPhysicalVmTracked, UntrustedForkHardwareIsolation, NoActiveLeaseForTerminalJob
         for j in 0u64..3 {
             if st.phys_spoke[j] < 3 {
                 if st.lease_phase[j] == 0
@@ -535,11 +514,6 @@ test "formal model check: scheduler fencing, budget, Apple SLA, and fork isolati
     assert space.states_len() > 100
 }
 
-// ============================================================================
-// EXHAUSTIVE FORMAL VERIFICATION: CACHE ANTI-POISONING MODEL
-// ============================================================================
-// Namespaces: 0=protected/main, 1=isolated/fork-pr
-// Cache states: 0=Clean, 1=Trusted, 2=PoisonedByUntrusted
 @derive(Eq, Hash, Copy, Show)
 struct CacheState {
     clock: u8,
@@ -587,13 +561,12 @@ impl verify.Model<CacheState, CacheAction> for CacheIsolationModel {
         let next = st
         match a {
             .WriteWithToken { spoke, is_fork_tok, target_ns } => {
-                // Trusted token bound to spoke 0, write_ns = 0, exp = 2.
-                // Fork token bound to spoke 1, write_ns = 1, exp = 2.
+
                 let expected_spoke: u8 = if is_fork_tok { 1 } else { 0 }
                 let allowed_write_ns: u8 = if is_fork_tok { 1 } else { 0 }
                 let revoked = if is_fork_tok { next.fork_tok_revoked } else { next.trusted_tok_revoked }
                 if spoke != expected_spoke || revoked || next.clock >= 2 || target_ns != allowed_write_ns {
-                    // Rejected write leaves state unchanged
+
                     return .Some(next)
                 }
                 next.ns_state[target_ns.to_u64()] = if is_fork_tok { 2 } else { 1 }

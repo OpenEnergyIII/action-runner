@@ -1,6 +1,6 @@
 namespace acr_core
 
-/// Hard Apple macOS Virtualization SLA cap per physical Apple Silicon host.
+// Apple macOS SLA hard cap: at most 2 concurrent macOS VMs per Apple Silicon host.
 pub const APPLE_MAX_DARWIN_VMS: u64 = 2
 
 @derive(Eq, Hash, Show, Copy, std.Json)
@@ -132,9 +132,6 @@ pub struct InvariantViolation {
     pub detail: str,
 }
 
-/// Pure OS compatibility rule:
-/// - Darwin jobs run ONLY on Darwin hosts (Apple Silicon).
-/// - Linux jobs run on Linux hosts OR surplus capacity on Apple Silicon Darwin hosts (VZLinuxBootLoader).
 pub fn os_compatible(req_os: OsFamily, host_os: OsFamily) -> bool {
     match req_os {
         .Darwin => host_os == .Darwin
@@ -142,9 +139,6 @@ pub fn os_compatible(req_os: OsFamily, host_os: OsFamily) -> bool {
     }
 }
 
-/// Pure CPU arch compatibility rule:
-/// - `Any` matches any host arch.
-/// - Darwin Apple Silicon hosts run `Aarch64` for both Darwin and Linux guests.
 pub fn arch_compatible(req_arch: CpuArch, host_arch: CpuArch) -> bool {
     match req_arch {
         .Any => true
@@ -153,7 +147,6 @@ pub fn arch_compatible(req_arch: CpuArch, host_arch: CpuArch) -> bool {
     }
 }
 
-/// Returns true if every label in `required` is present in `available`.
 pub fn labels_subset(required: [str], available: [str]) -> bool {
     for r in required {
         let found = for a in available {
@@ -170,9 +163,6 @@ pub fn labels_subset(required: [str], available: [str]) -> bool {
     true
 }
 
-/// Derives branch/fork-isolated cache access policy.
-/// Fixes the v1 prefix mismatch so PR builds both read & write `isolated/...` while
-/// never being granted write access to `protected/<repo>/<base_branch>`.
 pub fn derive_cache_policy(
     repo_full_name: str,
     base_branch: str,

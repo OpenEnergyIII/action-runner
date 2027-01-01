@@ -1,5 +1,3 @@
-# OpenTofu / Terraform module: Cloudflare One (Zero Trust WARP + Private Route) for `acr hub`
-# Exposes ZERO public DNS records; routes private LAN/VLAN CIDR over outbound cloudflared tunnel.
 terraform {
   required_version = ">= 1.6.0"
   required_providers {

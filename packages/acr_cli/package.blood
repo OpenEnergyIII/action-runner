@@ -1,5 +1,3 @@
-/// Root `acr` single-binary CLI composing Hub, Spoke, Solo, PKI, Ctl, Doctor, Verify,
-/// and audited AWS-LC TLS/Crypto (`tls.awslc` + `crypto.awslc`).
 Package {
     name: "acr_cli"
     entry: "acr_cli.main"

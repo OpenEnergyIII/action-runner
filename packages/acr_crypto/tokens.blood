@@ -1,24 +1,18 @@
 namespace acr_crypto
 
-/// Domain separation prefix for Spoke enrollment join tokens (v1).
 pub const DOMAIN_JOIN_V1: str = "ACR-JOIN-V1:"
 
-/// Domain separation prefix for Job lease capability tokens (v1).
 pub const DOMAIN_LEASE_V1: str = "ACR-LEASE-V1:"
 
-/// Domain separation prefix for Cache proxy signed access requests (v1).
 pub const DOMAIN_CACHE_V1: str = "ACR-CACHE-V1:"
 
-/// Domain separation prefix for Spoke dual-layer attestation proofs (v1).
 pub const DOMAIN_ATTEST_V1: str = "ACR-ATTEST-V1:"
 
-/// Crypto-agile algorithm identifier for RFC 8032 Ed25519 (ready for future `"ml-dsa-65"`).
+// Crypto-agile alg tag reserved for future hybrid/PQ signatures (e.g. ML-DSA-65).
 pub const ALG_ED25519: str = "ed25519"
 
-/// Wire schema version for v1 signed tokens.
 pub const TOKEN_VERSION_V1: u32 = 1
 
-/// Maximum tolerated clock skew (seconds) when checking `issued_at_s`.
 pub const CLOCK_SKEW_TOLERANCE_S: i64 = 30
 
 @derive(Eq, Hash, Copy, Show)
@@ -33,7 +27,6 @@ pub enum CryptoError {
     BackendError,
 }
 
-/// Computes the lowercase hex SHA-256 fingerprint of raw public key bytes.
 pub fn pubkey_fingerprint_hex(pubkey_bytes: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(pubkey_bytes))
 }
@@ -109,7 +102,6 @@ priv fn check_time_window(issued_at_s: i64, expires_at_s: i64, now_s: i64) fails
     }
 }
 
-/// Private signing key with redacted 32-byte seed and crypto-agile `alg_id`.
 @derive(Show)
 pub struct SigningKey {
     pub key_id: u32,
@@ -119,7 +111,6 @@ pub struct SigningKey {
     pub pubkey_fp_hex: str,
 }
 
-/// Public verifying key distributed to Spokes and stored in `KeyRing`.
 @derive(Eq, Hash, Show, std.Json)
 pub struct VerifyingKey {
     pub key_id: u32,
@@ -128,7 +119,6 @@ pub struct VerifyingKey {
     pub pubkey_fp_hex: str,
 }
 
-/// Constructs an Ed25519 `SigningKey` from a 32-byte secret seed.
 pub fn SigningKey.from_seed(key_id: u32, seed: [u8; 32]) -> SigningKey
     needs { crypto.Crypto } fails { CryptoError } {
     let pubkey = crypto.Crypto.ed25519_public_key(seed) catch {
@@ -146,7 +136,6 @@ pub fn SigningKey.from_seed(key_id: u32, seed: [u8; 32]) -> SigningKey
     }
 }
 
-/// Generates a fresh Ed25519 `SigningKey` using `std.sys.Random`.
 pub fn SigningKey.generate(key_id: u32) -> SigningKey
     needs { crypto.Crypto, std.sys.Random } fails { CryptoError } {
     let raw = std.sys.Random.bytes(32) catch {
@@ -160,7 +149,6 @@ pub fn SigningKey.generate(key_id: u32) -> SigningKey
     SigningKey.from_seed(key_id, seed)?
 }
 
-/// Derives the public `VerifyingKey` corresponding to `sk`.
 pub fn SigningKey.verifying_key(sk: SigningKey) -> VerifyingKey {
     VerifyingKey {
         key_id: sk.key_id,
@@ -170,7 +158,6 @@ pub fn SigningKey.verifying_key(sk: SigningKey) -> VerifyingKey {
     }
 }
 
-/// Signs `domain || payload` with `sk`, returning a lowercase hex signature.
 pub fn SigningKey.sign_domain(sk: SigningKey, domain: str, payload: [u8]) -> str
     needs { crypto.Crypto } fails { CryptoError } {
     if sk.alg_id != ALG_ED25519 {
@@ -187,7 +174,6 @@ pub fn SigningKey.sign_domain(sk: SigningKey, domain: str, payload: [u8]) -> str
     std.enc.hex_str(sig)
 }
 
-/// Constructs a `VerifyingKey` directly from raw 32-byte Ed25519 public key bytes.
 pub fn VerifyingKey.from_pubkey_bytes(key_id: u32, pubkey: [u8; 32]) -> VerifyingKey {
     VerifyingKey {
         key_id,
@@ -197,7 +183,6 @@ pub fn VerifyingKey.from_pubkey_bytes(key_id: u32, pubkey: [u8; 32]) -> Verifyin
     }
 }
 
-/// Verifies a hex signature over `domain || payload` under `vk`.
 pub fn VerifyingKey.verify_domain(
     vk: VerifyingKey,
     domain: str,
@@ -215,7 +200,6 @@ pub fn VerifyingKey.verify_domain(
     }
 }
 
-/// Trust store supporting zero-downtime overlapping key rotation and immediate Spoke revocation.
 @derive(Eq, Show, std.Json)
 pub struct KeyRing {
     pub active_key_id: u32,
@@ -223,7 +207,6 @@ pub struct KeyRing {
     pub revoked_spoke_fps: Vec<str>,
 }
 
-/// Creates a new `KeyRing` with `initial_key` as the active verifying key.
 pub fn KeyRing.new(move initial_key: VerifyingKey) -> KeyRing {
     let active_id = initial_key.key_id
     KeyRing {
@@ -233,7 +216,6 @@ pub fn KeyRing.new(move initial_key: VerifyingKey) -> KeyRing {
     }
 }
 
-/// Inserts or replaces a verifying key in the ring without changing `active_key_id`.
 pub fn KeyRing.add_key(mut ring: KeyRing, move key: VerifyingKey) {
     for i in 0u64..ring.keys.len() {
         if ring.keys[i].key_id == key.key_id {
@@ -244,14 +226,12 @@ pub fn KeyRing.add_key(mut ring: KeyRing, move key: VerifyingKey) {
     ring.keys.push(move key)
 }
 
-/// Rotates `active_key_id` to `next_key` while keeping previously added keys valid for overlap.
 pub fn KeyRing.rotate_to(mut ring: KeyRing, move next_key: VerifyingKey) {
     let next_id = next_key.key_id
     ring.add_key(move next_key)
     ring.active_key_id = next_id
 }
 
-/// Retires a non-active key from the ring. Refuses to retire `active_key_id` (returns `false`).
 pub fn KeyRing.retire_key(mut ring: KeyRing, key_id: u32) -> bool {
     if key_id == ring.active_key_id {
         return false
@@ -267,7 +247,6 @@ pub fn KeyRing.retire_key(mut ring: KeyRing, key_id: u32) -> bool {
     false
 }
 
-/// Immediately revokes a Spoke public key fingerprint (idempotent).
 pub fn KeyRing.revoke_spoke(mut ring: KeyRing, spoke_pubkey_fp: str) {
     if spoke_pubkey_fp.is_empty() || ring.is_spoke_revoked(spoke_pubkey_fp) {
         return
@@ -275,7 +254,6 @@ pub fn KeyRing.revoke_spoke(mut ring: KeyRing, spoke_pubkey_fp: str) {
     ring.revoked_spoke_fps.push(spoke_pubkey_fp.clone())
 }
 
-/// Returns `true` if `spoke_pubkey_fp` has been revoked.
 pub fn KeyRing.is_spoke_revoked(ring: KeyRing, spoke_pubkey_fp: str) -> bool {
     for fp in ring.revoked_spoke_fps {
         if ct_eq_str(fp, spoke_pubkey_fp) {
@@ -285,7 +263,6 @@ pub fn KeyRing.is_spoke_revoked(ring: KeyRing, spoke_pubkey_fp: str) -> bool {
     false
 }
 
-/// Looks up a verifying key by `key_id`.
 pub fn KeyRing.find_key(ring: KeyRing, key_id: u32) -> Option<VerifyingKey> {
     for k in ring.keys {
         if k.key_id == key_id {
@@ -294,10 +271,6 @@ pub fn KeyRing.find_key(ring: KeyRing, key_id: u32) -> Option<VerifyingKey> {
     }
     .None
 }
-
-// ============================================================================
-// JOIN TOKENS (v1)
-// ============================================================================
 
 @derive(Eq, Show, std.Json)
 pub struct JoinTokenClaimsV1 {
@@ -318,7 +291,6 @@ pub struct SignedJoinToken {
     pub signature_hex: str,
 }
 
-/// Signs `JoinTokenClaimsV1` under `DOMAIN_JOIN_V1` with the Hub's `SigningKey`.
 pub fn sign_join_token(key: SigningKey, claims: JoinTokenClaimsV1) -> SignedJoinToken
     needs { crypto.Crypto } fails { CryptoError } {
     if claims.version != TOKEN_VERSION_V1
@@ -340,7 +312,6 @@ pub fn sign_join_token(key: SigningKey, claims: JoinTokenClaimsV1) -> SignedJoin
     }
 }
 
-/// Verifies a `SignedJoinToken` against `ring`, `expected_cluster_id`, and `now_s`.
 pub fn verify_join_token(
     ring: KeyRing,
     token: SignedJoinToken,
@@ -371,10 +342,6 @@ pub fn verify_join_token(
     token.claims.clone()
 }
 
-// ============================================================================
-// LEASE TOKENS (v1)
-// ============================================================================
-
 @derive(Eq, Show, std.Json)
 pub struct LeaseTokenClaimsV1 {
     pub version: u32,
@@ -400,7 +367,6 @@ pub struct SignedLeaseToken {
     pub signature_hex: str,
 }
 
-/// Builds `LeaseTokenClaimsV1` directly from an `acr_core.LeaseRecord` and `acr_core.JobRecord`.
 pub fn LeaseTokenClaimsV1.from_lease(
     jti: str,
     hub_key_id: u32,
@@ -428,7 +394,6 @@ pub fn LeaseTokenClaimsV1.from_lease(
     }
 }
 
-/// Signs `LeaseTokenClaimsV1` under `DOMAIN_LEASE_V1` with the Hub's `SigningKey`.
 pub fn sign_lease_token(key: SigningKey, claims: LeaseTokenClaimsV1) -> SignedLeaseToken
     needs { crypto.Crypto } fails { CryptoError } {
     if claims.version != TOKEN_VERSION_V1
@@ -454,9 +419,6 @@ pub fn sign_lease_token(key: SigningKey, claims: LeaseTokenClaimsV1) -> SignedLe
     }
 }
 
-/// Verifies a `SignedLeaseToken` against `ring`, `local_spoke_pubkey_fp`, and `now_s`.
-/// Checks key_id, Ed25519 signature over `DOMAIN_LEASE_V1 || canonical_json`, spoke revocation,
-/// spoke fingerprint binding, and time window (`now_s >= issued_at_s` within 30s skew, `now_s < expires_at_s`).
 pub fn verify_lease_token(
     ring: KeyRing,
     token: SignedLeaseToken,
@@ -496,10 +458,6 @@ pub fn verify_lease_token(
     token.claims.clone()
 }
 
-// ============================================================================
-// NODE ATTESTATION (DUAL-LAYER SPOKE AUTH)
-// ============================================================================
-
 @derive(Eq, Show, std.Json)
 pub struct AttestationChallenge {
     pub cluster_id: str,
@@ -531,7 +489,6 @@ priv struct AttestationSigningPayload {
     pub timestamp_s: i64,
 }
 
-/// Generates a fresh 32-byte random attestation challenge for a Spoke.
 pub fn AttestationChallenge.generate(
     cluster_id: str,
     spoke_id: str,
@@ -559,7 +516,6 @@ pub fn AttestationChallenge.generate(
     }
 }
 
-/// Signs an `AttestationChallenge` using the Spoke's enrolled `SigningKey` under `DOMAIN_ATTEST_V1`.
 pub fn sign_attestation(
     spoke_key: SigningKey,
     challenge: AttestationChallenge,
@@ -594,8 +550,6 @@ pub fn sign_attestation(
     }
 }
 
-/// Verifies a Spoke's `AttestationProof` against its enrolled `VerifyingKey`, revocation list in
-/// `ring`, original `challenge`, and current wall-clock time `now_s`.
 pub fn verify_attestation(
     spoke_vk: VerifyingKey,
     ring: KeyRing,
@@ -647,14 +601,6 @@ pub fn verify_attestation(
     }
 }
 
-// ============================================================================
-// CACHE NAMESPACE AUTHORIZATION & DOMAIN-SEPARATED CACHE REQUESTS
-// ============================================================================
-
-/// Enforces exact cache namespace authorization against verified `LeaseTokenClaimsV1`.
-/// - Writes require exact match with `claims.cache_write_namespace` (and untrusted forks can never
-///   write any `protected/` namespace).
-/// - Reads require exact membership in `claims.cache_read_namespaces`.
 pub fn verify_cache_access(claims: LeaseTokenClaimsV1, target_ns: str, is_write: bool) -> bool {
     if target_ns.is_empty() {
         return false
@@ -694,7 +640,6 @@ pub struct SignedCacheAccessRequest {
     pub signature_hex: str,
 }
 
-/// Signs a `CacheAccessRequestV1` under `DOMAIN_CACHE_V1` with the Spoke's `SigningKey`.
 pub fn sign_cache_request(
     spoke_key: SigningKey,
     request: CacheAccessRequestV1,
@@ -717,8 +662,6 @@ pub fn sign_cache_request(
     }
 }
 
-/// Verifies a signed cache access request under `DOMAIN_CACHE_V1` against the enrolled Spoke key,
-/// `ring` revocation list, and verified `lease_claims`.
 pub fn verify_cache_request(
     spoke_vk: VerifyingKey,
     ring: KeyRing,

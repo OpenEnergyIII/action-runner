@@ -1,6 +1,5 @@
 namespace acr_cli
 
-/// Default Hub base URL used by `acr ctl` when `--hub` and `ACR_HUB_URL` are omitted.
 pub const DEFAULT_CTL_HUB_URL: str = "http://127.0.0.1:8443"
 
 priv fn ctl_usage_text() -> str {
@@ -200,7 +199,6 @@ priv fn run_ctl_enqueue(hub_url: str, args: [str], as_json: bool) -> u8
     write_simple_ctl_result(resp, enq_req.job_id, as_json)?
 }
 
-/// Entry point for `acr ctl <subcommand> ...` (`args` excludes the leading `"ctl"` token).
 pub fn run_ctl(args: [str]) -> u8
     needs { http.Client, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError } {

@@ -1,10 +1,7 @@
 namespace acr_net
 
-/// Default maximum HTTP control-plane request body size (1 MiB).
 pub const HUB_MAX_BODY_BYTES: u64 = 1_048_576
 
-/// Single-writer Hub control-plane state machine coupling `acr_core.ClusterState`,
-/// cryptographic lease/join signing (`acr_crypto`), Spoke heartbeat fencing, and command queues.
 pub struct HubRuntimeState {
     pub cluster_id: str,
     pub cluster: acr_core.ClusterState,
@@ -23,7 +20,6 @@ pub struct HubRuntimeState {
     pub tick_counter: i64,
 }
 
-/// Tuning and fencing timeout parameters for `HubRuntimeState`.
 @derive(Eq, Show, Copy)
 pub struct HubRuntimeOptions {
     pub allow_local_enqueue: bool = true,
@@ -96,10 +92,6 @@ pub fn HubRuntimeState.from_recovered(
         tick_counter: 0,
     }
 }
-
-// ============================================================================
-// Private Association Helpers
-// ============================================================================
 
 priv fn upsert_spoke_last_seen(mut rt: HubRuntimeState, spoke_id: str, now_s: u64) {
     for i in 0..rt.spoke_last_seen_s.len() {
@@ -253,14 +245,6 @@ priv fn json_simple(status: u16, ok: bool, message: str) -> (u16, str) {
     (status, std.json.encode(SimpleResponse { ok, message: message.clone() }))
 }
 
-// ============================================================================
-// Fencing & Deterministic Scheduler Dispatch
-// ============================================================================
-
-/// Evaluates Spoke heartbeat timeouts against `now_s`:
-/// 1. Spokes silent for `>= hub_disconnect_timeout_secs` transition offline and enter `Reclaiming`.
-/// 2. Spokes silent for `>= hub_force_reclaim_timeout_secs` are marked `fenced = true`; when
-///    `auto_force_reclaim` is enabled, their `Reclaiming` leases are force-reclaimed and re-queued.
 pub fn HubRuntimeState.tick_fencing(mut rt: HubRuntimeState, now_s: u64) {
     let mutated = false
     for i in 0..rt.spoke_last_seen_s.len() {
@@ -303,8 +287,6 @@ pub fn HubRuntimeState.tick_fencing(mut rt: HubRuntimeState, now_s: u64) {
     }
 }
 
-/// Schedules eligible queued jobs onto online Spokes, transitions `Minting -> PendingAck`,
-/// signs `LeaseTokenClaimsV1` with `hub_key`, and enqueues `LaunchLease` commands for Spokes.
 pub fn HubRuntimeState.schedule_and_dispatch(
     mut rt: HubRuntimeState,
     now_s: u64,
@@ -396,7 +378,6 @@ pub fn HubRuntimeState.schedule_and_dispatch(
     }
 }
 
-/// Materializes `ClusterStatusResponse` from current `HubRuntimeState`.
 pub fn HubRuntimeState.build_status_response(rt: HubRuntimeState) -> ClusterStatusResponse {
     let spokes_total = rt.cluster.spokes.len()
     let spokes_online: u64 = 0
@@ -443,10 +424,6 @@ pub fn HubRuntimeState.build_status_response(rt: HubRuntimeState) -> ClusterStat
         leases: rt.cluster.leases.clone(),
     }
 }
-
-// ============================================================================
-// Pure HTTP Control-Plane Route Handlers
-// ============================================================================
 
 priv fn handle_enroll(
     mut rt: HubRuntimeState,
@@ -794,19 +771,6 @@ priv fn handle_debug_enqueue(mut rt: HubRuntimeState, body: str) -> (u16, str) {
     json_simple(200, true, "enqueued")
 }
 
-/// Pure socket-free HTTP control router returning `(status_code, json_body)`.
-///
-/// Supported routes:
-/// - `GET  /healthz`
-/// - `POST /v2/spoke/enroll`
-/// - `POST /v2/spoke/heartbeat`
-/// - `POST /v2/spoke/report`
-/// - `GET  /v2/ctl/status`
-/// - `POST /v2/ctl/spoke/drain`
-/// - `POST /v2/ctl/spoke/undrain`
-/// - `POST /v2/ctl/spoke/evict`
-/// - `POST /v2/ctl/job/cancel`
-/// - `POST /v2/debug/enqueue`
 pub fn HubRuntimeState.handle_http_request(
     mut rt: HubRuntimeState,
     method: str,
@@ -906,8 +870,6 @@ priv fn event_kind_for_route(path: str) -> str {
     }
 }
 
-/// Executes `handle_http_request` and commits both the FSM WAL event (`acr_store.append_event`)
-/// and materialized cluster snapshot (`acr_store.save_cluster_snapshot`) on every mutating request.
 pub fn HubRuntimeState.handle_http_request_persisted(
     mut rt: HubRuntimeState,
     method: str,
@@ -931,12 +893,6 @@ pub fn HubRuntimeState.handle_http_request_persisted(
     (status, resp_json)
 }
 
-// ============================================================================
-// HTTP/1.1 Wire Framing & Persisted `http.ConnHandler` Implementation
-// ============================================================================
-
-/// Writes a clean HTTP/1.1 response with `Content-Type: application/json`, exact `Content-Length`,
-/// optional `Date` header line, and `Connection: close` when `close` is true.
 pub fn write_http_json_response(
     mut tx: std.bytes.Bytes,
     status: u16,
@@ -957,11 +913,6 @@ priv fn wall_clock_secs() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000_000
 }
 
-/// Persisted Hub HTTP/1.1 handler wrapping `HubRuntimeState` and committing every mutating request
-/// to `acr_store` (`append_event` + `save_cluster_snapshot`).
-///
-/// Paired with `HubConnLayer` (`http.ConnHandler`, Blood `pkg/http`'s service-based `http.Handler`
-/// counterpart allowing `needs { crypto.Crypto, sql.Db, std.sys.Clock }`).
 pub struct HubHttpHandler {
     pub state: HubRuntimeState,
     pub max_body_bytes: u64,
@@ -977,7 +928,6 @@ pub fn HubHttpHandler.new(
     }
 }
 
-/// Pre-body HTTP/1.1 head validator matching `http.Handler.check_head` / `http.ConnHandler.check_head`.
 pub fn HubHttpHandler.check_head(
     mut h: HubHttpHandler,
     head: http.RequestHead,
@@ -999,9 +949,6 @@ pub fn HubHttpHandler.check_head(
     true
 }
 
-/// Processes a wire HTTP/1.1 request at explicit timestamp `now_s`, persisting mutations to SQLite
-/// WAL via `acr_store.append_event` & `acr_store.save_cluster_snapshot` and writing the framed
-/// HTTP/1.1 JSON response into `tx`.
 pub fn HubHttpHandler.handle_wire_at(
     mut h: HubHttpHandler,
     req: http.WireRequest,
@@ -1045,7 +992,6 @@ pub fn HubHttpHandler.handle_wire_at(
     }
 }
 
-/// Processes a wire HTTP/1.1 request using `std.sys.Clock` for `now_s`.
 pub fn HubHttpHandler.handle_wire(
     mut h: HubHttpHandler,
     req: http.WireRequest,
@@ -1058,8 +1004,6 @@ pub fn HubHttpHandler.handle_wire(
     h.handle_wire_at(req, rx, date, close, mut tx, now_s)
 }
 
-/// Runs periodic `tick_fencing` and `schedule_and_dispatch`, committing any state mutations
-/// durably to SQLite WAL (`acr_store`).
 pub fn HubHttpHandler.tick_persisted(
     mut h: HubHttpHandler,
     now_s: u64,
@@ -1078,9 +1022,7 @@ pub fn HubHttpHandler.tick_persisted(
     }
 }
 
-/// Service-based `http.ConnHandler` layer bridging `HubHttpHandler` into Blood `pkg/http`'s
-/// non-blocking `http.Reactor` and `http.received_handler_service` while preserving static
-/// `crypto.Crypto` and `sql.Db` capabilities.
+// http.ConnHandler (not pure http.Handler) is required so HTTP handlers can use sql.Db and crypto.Crypto.
 pub layer HubConnLayer(
     shared: std.sync.Shared<std.sync.Mutex<HubHttpHandler>>,
 ): http.ConnHandler needs { crypto.Crypto, sql.Db, std.sys.Clock } {
@@ -1108,9 +1050,6 @@ pub layer HubConnLayer(
     }
 }
 
-/// Serves `HubHttpHandler` over a borrowed non-blocking listener socket (effectful counterpart to
-/// `http.serve_handler`), running periodic fencing & scheduler ticks every `tick_ms` and invoking
-/// `on_tick` on each reactor cycle until `http.TickAction.Stop` or task scope cancellation.
 pub fn serve_hub_on(
     listener: std.os.Fd,
     shared: std.sync.Shared<std.sync.Mutex<HubHttpHandler>>,

@@ -9,7 +9,6 @@ USAGE:
 """
 }
 
-/// Decodes a 64-character hex string into a 32-byte Ed25519 seed.
 pub fn decode_seed_hex_32(hex_s: str) -> Option<[u8; 32]> {
     let trimmed = hex_s.trim()
     if trimmed.len() != 64 {
@@ -25,7 +24,6 @@ pub fn decode_seed_hex_32(hex_s: str) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-/// Loads a persisted 64-hex Ed25519 seed file into an `acr_crypto.SigningKey`.
 pub fn load_signing_key_file(
     path: str,
     key_id: u32 = 1u32,
@@ -43,7 +41,6 @@ pub fn load_signing_key_file(
     .Ok(move sk)
 }
 
-/// Persists an `acr_crypto.SigningKey`'s 32-byte seed as a `0600` 64-hex file.
 pub fn save_signing_key_file(
     path: str,
     sk: acr_crypto.SigningKey,
@@ -59,7 +56,6 @@ pub fn save_signing_key_file(
     .Ok(())
 }
 
-/// Loads an existing 64-hex Ed25519 key file, or generates and persists a new key if missing.
 pub fn load_or_create_signing_key(
     path: str,
     key_id: u32 = 1u32,
@@ -79,7 +75,6 @@ pub fn load_or_create_signing_key(
     .Ok(move sk)
 }
 
-/// Issues a signed `SignedJoinToken` using CSPRNG nonce generation.
 pub fn issue_signed_join_token(
     hub_key: acr_crypto.SigningKey,
     cluster_id: str,
@@ -116,7 +111,6 @@ pub fn issue_signed_join_token(
     .Ok(move signed)
 }
 
-/// Verifies a JSON-encoded `SignedJoinToken` (or `SignedLeaseToken`) against `vk` at `now_s`.
 pub fn verify_any_signed_token(
     vk: acr_crypto.VerifyingKey,
     token_json: str,
@@ -267,7 +261,6 @@ priv fn run_pki_verify_token(args: [str]) -> u8
     }
 }
 
-/// Entry point for `acr pki <subcommand> ...` (`args` excludes the leading `"pki"` token).
 pub fn run_pki(args: [str]) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto }
     fails { std.sys.IoError } {

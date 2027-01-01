@@ -19,8 +19,6 @@ priv fn find_last_colon(s: str) -> Option<u64> {
     found
 }
 
-/// Parses a `host:port` or `[ipv6]:port` listen specification (supporting port `0`),
-/// returning `(bind_host_text, resolved_socket_addr)`.
 pub fn parse_hub_listen_addr(raw: str) -> Result<(str, std.sys.SocketAddr), str>
     needs { std.sys.Dns } {
     let trimmed = raw.trim()
@@ -80,10 +78,6 @@ pub fn parse_hub_listen_addr(raw: str) -> Result<(str, std.sys.SocketAddr), str>
     }
     .Ok((bind_host, addrs[0]))
 }
-
-// ============================================================================
-// GitHub Actions Runner Scale Set Poller State & URL / Secret Resolution
-// ============================================================================
 
 pub struct ForgePollerEntry {
     pub cfg: acr_forge.ScaleSetConfig,
@@ -146,7 +140,6 @@ priv fn resolve_forge_token(secret_ref: str) -> Option<str> needs { std.sys.Env,
     .None
 }
 
-/// Parses `ForgeConfig.url` + `scale_set_name` into `(api_base_url, owner, scale_set_id, clean_scale_set_name)`.
 pub fn parse_scaleset_endpoint(
     raw_url: str,
     raw_scale_set_name: str,
@@ -166,7 +159,6 @@ pub fn parse_scaleset_endpoint(
         }
     }
 
-    // Support `scale_set_name = "my-set:42"` or numeric `"42"`
     if find_last_colon(clean_name) is .Some(cidx) {
         let tail = clean_name[(cidx + 1)..clean_name.len()].trim()
         let parsed_opt: Option<u64> = try std.num.parse_u64(tail)
@@ -214,7 +206,6 @@ pub fn parse_scaleset_endpoint(
         }
     }
 
-    // Extract optional `/orgs/<owner>` and `/runner-scalesets/<id>` from path segments
     let owner = "default-org"
     let prefix_segments: Vec<str> = []
     let found_orgs = false
@@ -430,11 +421,6 @@ priv fn poll_single_forge_entry(
     }
 }
 
-// ============================================================================
-// `acr hub` Live Entry Point
-// ============================================================================
-
-/// Entry point for `acr hub ...` (`args` excludes the leading `"hub"` token).
 pub fn run_hub(args: [str]) -> u8
     needs {
         http.Client,

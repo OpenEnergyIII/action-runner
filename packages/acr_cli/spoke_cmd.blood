@@ -7,7 +7,6 @@ USAGE:
 """
 }
 
-/// Outcome of processing a single `LaunchLease` command on a Spoke.
 @derive(Eq, Show)
 pub enum SpokeLaunchOutcome {
     CompletedSync,
@@ -15,9 +14,6 @@ pub enum SpokeLaunchOutcome {
     BootFailed { reason: str },
 }
 
-/// Resolves `--driver` / `cfg.sandbox.driver` (`auto`, `exec_sandbox`, `oci`, `incus`,
-/// `firecracker`, `bloodvm`, `darwin_vz`, `systemd_nspawn`, `openshell`, `plugin`) into a
-/// concrete `acr_sandbox.UnifiedDriver` and enrollment `supports_strict_vm` capability flag.
 pub fn build_spoke_driver(
     driver_arg: str,
     cfg: acr_config.AcrConfig,
@@ -148,8 +144,6 @@ pub fn build_spoke_driver(
     }
 }
 
-/// Sweeps any leftover crash-ledger instances on Spoke boot using `destroy_fenced`, removes
-/// cleaned ledger entries, and invokes `driver.sweep_orphans([])`.
 pub fn sweep_spoke_ledger(
     driver: acr_sandbox.UnifiedDriver,
 ) -> Result<u64, sql.Error> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -200,8 +194,6 @@ priv fn destroy_handle_logged(
     }
 }
 
-/// Autonomously destroys all active sandboxes and clears `spoke_ledger` when Hub ACK silence
-/// reaches `spoke_self_fence_timeout_secs`.
 pub fn self_fence_active_sandboxes(
     driver: acr_sandbox.UnifiedDriver,
     mut active_handles: Vec<acr_sandbox.SandboxHandle>,
@@ -270,12 +262,6 @@ priv fn send_lease_report_best_effort(
     }
 }
 
-/// Validates and executes a `LaunchLease` command with full defense-in-depth:
-/// 1. Verifies `SignedLeaseToken` signature, spoke pubkey fingerprint, expiry, and fork strict-VM claim.
-/// 2. Validates `acr_sandbox.validate_driver_for_spec` against local driver capabilities.
-/// 3. Records `acr_store.ledger_record_boot` BEFORE booting the sandbox.
-/// 4. Creates and starts the sandbox via `UnifiedDriver`.
-/// 5. Sends `AckStart`, inspects exit status, runs `destroy_fenced` + `ledger_remove` + `Completed` when done.
 pub fn execute_spoke_launch_lease(
     hub_url: str,
     spoke_id: str,
@@ -289,7 +275,7 @@ pub fn execute_spoke_launch_lease(
 ) -> SpokeLaunchOutcome
     needs { http.Client, crypto.Crypto, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { sql.Error } {
-    // 1. Cryptographic lease token verification
+
     let signed_res = try std.json.decode<acr_crypto.SignedLeaseToken>(cmd.signed_lease_json)
     let .Ok(signed_token) = move signed_res else {
         let reason = "malformed signed_lease_json"
@@ -343,7 +329,6 @@ pub fn execute_spoke_launch_lease(
         return .BootFailed { reason }
     }
 
-    // 2. Build SandboxSpec and validate driver isolation tier
     let guest_os: acr_core.OsFamily = if cmd.image_ref.contains("macos")
         || cmd.image_ref.contains("darwin")
     {
@@ -389,7 +374,6 @@ pub fn execute_spoke_launch_lease(
         return .BootFailed { reason }
     }
 
-    // 3. Record durable crash-ledger entry BEFORE launching sandbox
     let inst_res = try acr_sandbox.build_instance_id(caps.id, cmd.job_id, cmd.generation)
     let .Ok(pre_instance_id) = move inst_res else {
         let reason = "invalid job_id for sandbox instance"
@@ -413,7 +397,6 @@ pub fn execute_spoke_launch_lease(
         ephemeral_disk_path: std.path.join(work_root, pre_instance_id),
     })?
 
-    // 4. Create and start sandbox
     let start_res = try driver.create_and_start(spec)
     let handle = match move start_res {
         .Ok(h) => move h
@@ -432,7 +415,6 @@ pub fn execute_spoke_launch_lease(
         }
     }
 
-    // Update ledger with exact handle paths returned by driver
     let _ = acr_store.ledger_record_boot(acr_store.LedgerEntry {
         job_id: handle.job_id.clone(),
         generation: handle.generation.to_i64(),
@@ -442,7 +424,6 @@ pub fn execute_spoke_launch_lease(
         ephemeral_disk_path: handle.ephemeral_disk_path.clone(),
     })?
 
-    // 5. Report AckStart, check exit status, and complete or track asynchronously
     let _ = send_lease_report_best_effort(
         hub_url,
         spoke_id,
@@ -500,8 +481,6 @@ pub fn execute_spoke_launch_lease(
     .CompletedSync
 }
 
-/// Idempotently executes `FencedTeardown` for `(job_id, generation)`: destroys sandbox,
-/// removes local ledger record, and reports `Reclaimed` to Hub.
 pub fn execute_spoke_fenced_teardown(
     hub_url: str,
     spoke_id: str,
@@ -608,11 +587,6 @@ priv fn poll_async_handles(
     (finished, acked)
 }
 
-// ============================================================================
-// `acr spoke` Live Entry Point
-// ============================================================================
-
-/// Entry point for `acr spoke ...` (`args` excludes the leading `"spoke"` token).
 pub fn run_spoke(args: [str]) -> u8
     needs {
         http.Client,
@@ -752,7 +726,6 @@ pub fn run_spoke(args: [str]) -> u8
         }
     }
 
-    // If neither --config nor --cluster was passed, adopt cluster_id from the join token claims
     if !has_explicit_config && !has_explicit_cluster {
         let jt_res = try std.json.decode<acr_crypto.SignedJoinToken>(join_token_json)
         if jt_res is .Ok(jt) {

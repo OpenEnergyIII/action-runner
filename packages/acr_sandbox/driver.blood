@@ -88,7 +88,6 @@ pub struct SandboxError {
     pub message: str,
 }
 
-/// Unified 6-method contract implemented by every built-in and out-of-tree plugin driver.
 pub trait SandboxDriver {
     fn capabilities(d: Self) -> DriverCapabilities;
     fn prepare_image(d: Self, image_ref: str) -> str fails { SandboxError };
@@ -98,7 +97,6 @@ pub trait SandboxDriver {
     fn sweep_orphans(d: Self, known_active_ids: [str]) -> SweepReport fails { SandboxError };
 }
 
-/// Snapshot of host capabilities discovered by `acr doctor` / Spoke startup.
 @derive(Eq, Show, Copy, std.Json)
 pub struct HostProbe {
     pub host_os: acr_core.OsFamily,
@@ -115,7 +113,6 @@ pub struct HostProbe {
     pub has_openshell: bool,
 }
 
-/// Parses a driver ID string from `acr.toml` into `DriverKind`.
 pub fn parse_driver_kind(id: str) -> Option<DriverKind> {
     match id {
         "firecracker" => .Some(.Firecracker)
@@ -132,7 +129,6 @@ pub fn parse_driver_kind(id: str) -> Option<DriverKind> {
     }
 }
 
-/// Returns authoritative capability metadata for any supported driver.
 pub fn capabilities_for(kind: DriverKind) -> DriverCapabilities {
     match kind {
         .Firecracker => DriverCapabilities {
@@ -150,7 +146,7 @@ pub fn capabilities_for(kind: DriverKind) -> DriverCapabilities {
             kind: .BloodVm,
             id: "bloodvm",
             isolation_tier: .MicroVm,
-            // Explicitly unaudited per Deepam02/bloodvm README: never schedule untrusted forks on it yet!
+            // Unaudited VMM: keep false until third-party hypervisor audit completes.
             untrusted_fork_safe: false,
             supports_dind: true,
             supports_snapshots: true,
@@ -249,7 +245,6 @@ pub fn capabilities_for(kind: DriverKind) -> DriverCapabilities {
     }
 }
 
-/// Automatically selects the best native driver for a Mac mini or Linux home server.
 pub fn select_driver_for_host(probe: HostProbe) -> DriverKind {
     match probe.host_os {
         .Darwin => {

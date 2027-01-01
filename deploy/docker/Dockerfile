@@ -1,4 +1,3 @@
-# Multi-stage Linux build for `acr` (Blood v0.0.30 + Clang 19 + statically linked audited AWS-LC)
 FROM debian:trixie-slim AS builder
 
 ARG BLOOD_VERSION=0.0.30

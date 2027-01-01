@@ -27,10 +27,6 @@ export interface AcrClusterArgs {
   }>;
 }
 
-/**
- * Generates canonical `acr.toml` Hub + Spoke configurations for Pulumi stacks,
- * keeping 100% parity with the OpenTofu/Terraform and Ansible modules.
- */
 export class AcrHomeCluster extends pulumi.ComponentResource {
   public readonly hubToml: pulumi.Output<string>;
   public readonly spokeTomls: pulumi.Output<Record<string, string>>;

@@ -1,4 +1,3 @@
-# OpenTofu / Terraform module: Provision a lean 1 vCPU / 1 GB RAM / 12 GB disk `acr hub` VM on Proxmox VE
 terraform {
   required_version = ">= 1.6.0"
   required_providers {
@@ -68,7 +67,6 @@ resource "proxmox_virtual_environment_vm" "acr_hub" {
     vm_id = var.template_vm_id
   }
 
-  # Right-sized controller-only footprint: 1 vCPU / 1 GB RAM / 12 GB disk (0 local CI slots)
   cpu {
     cores = 1
     type  = "host"

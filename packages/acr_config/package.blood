@@ -1,4 +1,3 @@
-/// Canonical declarative configuration (`acr.toml`) parser, validator, and network presets.
 Package {
     name: "acr_config"
     src: "."

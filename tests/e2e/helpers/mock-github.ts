@@ -71,14 +71,6 @@ function jsonResponse(status: number, payload: unknown): Response {
   });
 }
 
-/**
- * Starts a real local `Bun.serve` HTTP server on `127.0.0.1:0` implementing the
- * GitHub Actions Runner Scale Sets API endpoints consumed by `packages/acr_forge/github_scaleset.blood`:
- * - `POST   /orgs/:owner/actions/runner-scalesets/:id/sessions`
- * - `GET    /messages?lastMessageId=<n>`
- * - `DELETE /messages/:id`
- * - `POST   /orgs/:owner/actions/runner-scalesets/:id/generate-jitconfig`
- */
 export function startMockGitHubServer(
   opts: MockGitHubOptions = {},
 ): MockGitHubServer {
@@ -119,7 +111,6 @@ export function startMockGitHubServer(
       const pathname = url.pathname;
       const method = req.method.toUpperCase();
 
-      // 1. POST /orgs/:owner/actions/runner-scalesets/:id/sessions
       const sessionMatch =
         /^\/orgs\/([^/]+)\/actions\/runner-scalesets\/(\d+)\/sessions$/.exec(
           pathname,
@@ -160,7 +151,6 @@ export function startMockGitHubServer(
         });
       }
 
-      // 2. GET /messages?lastMessageId=<id>
       if (method === "GET" && pathname === "/messages") {
         const authErr = checkBearer(req, queueAccessToken);
         if (authErr) return authErr;
@@ -192,7 +182,6 @@ export function startMockGitHubServer(
         });
       }
 
-      // 3. DELETE /messages/:id
       const ackMatch = /^\/messages\/(\d+)$/.exec(pathname);
       if (method === "DELETE" && ackMatch) {
         const authErr = checkBearer(req, queueAccessToken);
@@ -207,7 +196,6 @@ export function startMockGitHubServer(
         return jsonResponse(200, { ok: true });
       }
 
-      // 4. POST /orgs/:owner/actions/runner-scalesets/:id/generate-jitconfig
       const jitMatch =
         /^\/orgs\/([^/]+)\/actions\/runner-scalesets\/(\d+)\/generate-jitconfig$/.exec(
           pathname,

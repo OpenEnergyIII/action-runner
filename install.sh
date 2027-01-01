@@ -98,7 +98,6 @@ echo "Downloading ${archive} (${tag})..."
 curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}"
 curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
 
-# Fail-closed SHA-256 verification before extracting or installing.
 expected_line="$(grep -E "[[:space:]]\*?${archive}\$" "${tmp}/SHA256SUMS.txt" | head -n 1 || true)"
 if [ -z "${expected_line}" ]; then
     echo "error: checksum entry for ${archive} not found in SHA256SUMS.txt" >&2

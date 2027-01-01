@@ -1,4 +1,3 @@
-/// Unified SandboxDriver abstraction for Linux home servers, Mac minis, Kubernetes, and plugins.
 Package {
     name: "acr_sandbox"
     src: "."

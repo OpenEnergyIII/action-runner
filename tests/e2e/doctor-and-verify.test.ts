@@ -84,7 +84,6 @@ describe("Outside-In CLI: doctor, verify, up, pki, and egress-fence", () => {
     expect(fs.existsSync(keyPath)).toBe(true);
     expect(fs.existsSync(pubPath)).toBe(true);
 
-    // Verify private seed file has strict 0600 permissions on POSIX
     const keyStat = fs.statSync(keyPath);
     expect(keyStat.mode & 0o777).toBe(0o600);
 
@@ -120,7 +119,6 @@ describe("Outside-In CLI: doctor, verify, up, pki, and egress-fence", () => {
     const validTokenFile = path.join(tmp, "valid-join-token.json");
     fs.writeFileSync(validTokenFile, validTokenJson, { mode: 0o600 });
 
-    // 1. Untampered token verifies with exit code 0
     const verifyOk = await runAcr([
       "pki",
       "verify-token",
@@ -132,7 +130,6 @@ describe("Outside-In CLI: doctor, verify, up, pki, and egress-fence", () => {
     expect(verifyOk.exitCode).toBe(0);
     expect(verifyOk.stdout.trim()).toBe("OK");
 
-    // 2. Tampered claims JSON (privilege escalation to spoke-02) MUST fail with exit code 1
     const tamperedClaims = {
       ...parsedToken,
       claims: {
@@ -154,7 +151,6 @@ describe("Outside-In CLI: doctor, verify, up, pki, and egress-fence", () => {
     expect(verifyBadClaims.exitCode).toBe(1);
     expect(verifyBadClaims.stdout.trim()).toBe("INVALID");
 
-    // 3. Tampered Ed25519 signature MUST fail with exit code 1
     const firstChar = parsedToken.signature_hex[0] === "a" ? "b" : "a";
     const tamperedSig = {
       ...parsedToken,
@@ -203,7 +199,6 @@ describe("Outside-In CLI: doctor, verify, up, pki, and egress-fence", () => {
     expect(nft).toContain(tailscaleDrop);
     expect(nft).toContain(lateralDrop);
 
-    // Explicit allowlist rule MUST be evaluated prior to the broad RFC1918 drop rule
     expect(nft.indexOf(allowRule)).toBeLessThan(nft.indexOf(rfc1918Drop));
   });
 });

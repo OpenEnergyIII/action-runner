@@ -1,4 +1,3 @@
-/// Outbound-only GitHub Actions Runner Scale Sets and Forgejo/Gitea adapter layer.
 Package {
     name: "acr_forge"
     src: "."

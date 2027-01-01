@@ -1,5 +1,3 @@
-/// Deterministic multi-actor whole-story cluster fault simulator (`tests/sim/`).
-/// `caps: []` guarantees zero ambient host side-effects outside explicit test layers.
 Package {
     name: "acr_sim"
     src: "."
